@@ -164,6 +164,7 @@
       this.biliAvatar.load(this.avatarPayload, { baseSize: 48, isFloat: true, lazyload: true });
     }
   }
+  class FixtureLateComment extends HTMLElement {}
   class FixtureActions extends HTMLElement {
     constructor() {
       super();
@@ -185,6 +186,7 @@
   customElements.define('bili-comments', FixtureComments);
   customElements.define('bili-comment-thread-renderer', FixtureThread);
   customElements.define('bili-comment-renderer', FixtureComment);
+  customElements.define('bili-late-comment', FixtureLateComment);
   customElements.define('bili-comment-action-buttons-renderer', FixtureActions);
   customElements.define('bili-comment-menu', class extends HTMLElement {});
 
@@ -443,8 +445,30 @@
       replyFlexShrink: getComputedStyle(reply).flexShrink,
       buttonWhiteSpace: getComputedStyle(reply.querySelector('button')).whiteSpace
     });
+    const actionStyle = actions.shadowRoot.querySelector('#bctr-action-style');
+    actionStyle.remove();
+    await waitFor(() => !!actions.shadowRoot.querySelector('#bctr-action-style'));
+    assert(!!actions.shadowRoot.querySelector('#bctr-action-style'), 'basic: action style recovers after removal');
     actions.shadowRoot.querySelector('#trigger').click();
     assert(actions.dataset.menuOpen === 'true', 'basic: native comment menu opens');
+    const oldMenu = actions.shadowRoot.querySelector('bili-comment-menu');
+    const replacementMenu = oldMenu.cloneNode(true);
+    oldMenu.replaceWith(replacementMenu);
+    await waitFor(() => actions.dataset.menuOpen === 'false');
+    actions.shadowRoot.querySelector('#trigger').click();
+    replacementMenu.dispatchEvent(new Event('select'));
+    assert(actions.dataset.menuOpen === 'false', 'basic: replaced native menu is rebound without polling');
+    const lateComment = document.createElement('bili-late-comment');
+    comments.shadowRoot.appendChild(lateComment);
+    setTimeout(() => {
+      if (!lateComment.isConnected) return;
+      const root = lateComment.attachShadow({ mode: 'open' });
+      root.innerHTML = '<bili-comment-action-buttons-renderer></bili-comment-action-buttons-renderer>';
+    }, 50);
+    await waitFor(() => !!lateComment.shadowRoot?.querySelector('bili-comment-action-buttons-renderer')?.shadowRoot?.querySelector('#bctr-action-style'), 6500);
+    assert(!!lateComment.shadowRoot.querySelector('bili-comment-action-buttons-renderer').shadowRoot.querySelector('#bctr-action-style'), 'basic: late shadow root is discovered without a full comment scan');
+    lateComment.remove();
+    actions.shadowRoot.querySelector('#trigger').click();
     document.querySelector('#playerWrap').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, composed: true }));
     document.querySelector('#playerWrap').click();
     assert(actions.dataset.menuOpen === 'false', 'basic: comment menu closes on outside pointer');

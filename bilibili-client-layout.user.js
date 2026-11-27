@@ -1407,7 +1407,10 @@
                     t.tabIndex = on ? 0 : -1; // 仅当前页签进入 Tab 顺序。
                 });
             }
-            if (next === 'comment') triggerCommentLazyLoad();
+            if (next === 'comment') {
+                syncActionRoots();
+                triggerCommentLazyLoad();
+            }
             markGeometryDirty();
             updateOverlayScrollbar();
             if (!silent) log('切换页签:', next);
@@ -1492,6 +1495,7 @@
     let lastShadowScanAt = 0;
     const shadowObservers = new Map();
     const actionRoots = new Set();
+    const pendingShadowHosts = new Set();
     let openActionMenu = null;
 
     /* 操作按钮位于多层 shadow，须单独注入：收紧间距、禁止文字竖排，并允许整行换行。
@@ -1533,6 +1537,7 @@
                 resetSbGeom();
                 scanShadowNodes(added);
             }
+            if (actionRoots.has(root)) syncActionRoot(root);
         });
         observer.observe(root, { childList: true, subtree: true });
         shadowObservers.set(root, observer);
@@ -1544,6 +1549,7 @@
         while (stack.length) {
             const el = stack.pop();
             if (!el || el.nodeType !== 1) continue;
+            if (el.localName.includes('comment') && !el.shadowRoot) pendingShadowHosts.add(el);
             if (el.localName === ACTION_TAG && el.shadowRoot) registerActionRoot(el.shadowRoot);
             if (el.shadowRoot) {
                 observeShadowRoot(el.shadowRoot);
@@ -1557,21 +1563,21 @@
         if (!root) return;
         actionRoots.add(root);
         observeShadowRoot(root);
-        if (layoutEnabled && activeTab === 'comment') {
-            injectActionStyle(root);
-            bindActionMenu(root.host, root);
+        syncActionRoot(root);
+    }
+
+    function syncActionRoot(root) {
+        if (!root.host || !root.host.isConnected) {
+            forgetActionRoot(root);
+            return;
         }
+        if (!layoutEnabled || activeTab !== 'comment') return;
+        injectActionStyle(root);
+        bindActionMenu(root.host, root);
     }
 
     function syncActionRoots() {
-        for (const root of Array.from(actionRoots)) {
-            if (!root.host || !root.host.isConnected) {
-                forgetActionRoot(root);
-                continue;
-            }
-            injectActionStyle(root);
-            bindActionMenu(root.host, root);
-        }
+        for (const root of Array.from(actionRoots)) syncActionRoot(root);
     }
 
     function isInsideActionMenu(node, boundary, menu) {
@@ -1678,6 +1684,7 @@
         for (const observer of shadowObservers.values()) observer.disconnect();
         shadowObservers.clear();
         actionRoots.clear();
+        pendingShadowHosts.clear();
         if (openActionMenu) closeActionMenu(openActionMenu);
         openActionMenu = null;
         if (shadowStyleEl) shadowStyleEl.remove();
@@ -1701,10 +1708,20 @@
             lastShadowScanAt = Date.now();
         }
 
-        // 自定义元素可能晚于插入才挂载 shadow root；5 秒一次兜底发现这种节点。
+        // 自定义元素可能晚于插入才挂载 shadow root；只复查这些宿主，不遍历整棵评论 DOM。
         const now = Date.now();
         if (now - lastShadowScanAt >= 5000) {
-            scanShadowNodes(sr.children);
+            for (const host of pendingShadowHosts) {
+                if (!host.isConnected) {
+                    pendingShadowHosts.delete(host);
+                    continue;
+                }
+                if (host.shadowRoot) {
+                    observeShadowRoot(host.shadowRoot);
+                    scanShadowNodes(host.shadowRoot.children);
+                    pendingShadowHosts.delete(host);
+                }
+            }
             for (const [root, observer] of shadowObservers) {
                 if (root.host && root.host.isConnected) continue;
                 observer.disconnect();
@@ -1713,7 +1730,6 @@
             }
             lastShadowScanAt = now;
         }
-        if (activeTab === 'comment') syncActionRoots();
 
         // 缓存命中直接返回；兼容没有 ShadowRoot.getElementById 的内核。
         if (shadowStyleEl && shadowStyleEl.isConnected && shadowStyleEl.parentNode === sr) return;
@@ -2695,7 +2711,6 @@
             routeObserver.observe(document.documentElement, { childList: true, subtree: true });
         }
         window.addEventListener('popstate', checkRouteAndShell);
-        window.addEventListener('hashchange', checkRouteAndShell);
         window.addEventListener('pageshow', checkRouteAndShell);
     }
 
