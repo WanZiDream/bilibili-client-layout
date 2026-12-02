@@ -27,49 +27,92 @@
     function installCommentCompatibility() {
         const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
         const registry = pageWindow.customElements;
-        if (registry && typeof pageWindow.Element.prototype.moveBefore === 'function' && !registry.define.bctrMoveCompatibility) {
+        const avatarStates = new WeakMap();
+        const patchedAvatarProtos = new WeakSet();
+        const patchedCommentProtos = new WeakSet();
+
+        function patchAvatarLoad(proto) {
+            if (patchedAvatarProtos.has(proto)) return;
+            const load = proto.load;
+            if (typeof load !== 'function') return;
+            const compatibleLoad = function (payload, config) {
+                avatarStates.set(this, { payload, config, dirty: false, checked: true });
+                return load.apply(this, arguments);
+            };
+            proto.load = compatibleLoad;
+            patchedAvatarProtos.add(proto);
+        }
+
+        if (registry && !registry.define.bctrCommentCompatibility) {
             const originalDefine = registry.define;
             registry.define = function (name, constructor, options) {
                 if (name === 'bili-comments' || name === 'bili-avatar') {
                     const proto = constructor.prototype;
-                    if (!proto.connectedMoveCallback) Object.defineProperty(proto, 'connectedMoveCallback', { configurable: true, value: function () {} });
+                    if (typeof pageWindow.Element.prototype.moveBefore === 'function' && !proto.connectedMoveCallback) {
+                        Object.defineProperty(proto, 'connectedMoveCallback', { configurable: true, value: function () {} });
+                    }
+                    if (name === 'bili-avatar') {
+                        patchAvatarLoad(proto);
+                        const disconnected = proto.disconnectedCallback;
+                        if (typeof disconnected === 'function' && !disconnected.bctrTrackAvatarState) {
+                            const trackedDisconnect = function () {
+                                const state = avatarStates.get(this);
+                                if (state) state.dirty = true;
+                                return disconnected.apply(this, arguments);
+                            };
+                            trackedDisconnect.bctrTrackAvatarState = true;
+                            proto.disconnectedCallback = trackedDisconnect;
+                        }
+                    }
                 }
                 return originalDefine.call(this, name, constructor, options);
             };
-            registry.define.bctrMoveCompatibility = true;
+            registry.define.bctrCommentCompatibility = true;
         }
         const roots = new WeakSet();
-        const avatarPayloads = new WeakMap();
-        let avatarLoadPatched = false;
-        let commentGetListPatched = false;
+        const pendingAvatarChecks = new Set();
+        let avatarCheckTimer = 0;
         const observer = new MutationObserver((records) => {
             for (const record of records) for (const node of record.addedNodes) scan(node);
         });
 
-        function adaptAvatar(avatar) {
-            if (!avatarLoadPatched) {
-                const proto = Object.getPrototypeOf(avatar);
-                const load = proto.load;
-                if (typeof load !== 'function') return;
-                const compatibleLoad = function (payload, config) {
-                    avatarPayloads.set(this, { payload, config });
-                    return load.apply(this, arguments);
-                };
-                proto.load = compatibleLoad;
-                avatarLoadPatched = true;
+        function flushAvatarChecks() {
+            avatarCheckTimer = 0;
+            for (const avatar of pendingAvatarChecks) {
+                pendingAvatarChecks.delete(avatar);
+                const saved = avatarStates.get(avatar);
+                if (!saved || !avatar.isConnected || avatar.loaded) continue;
+                const canvas = avatar.canvasElement || avatar.shadowRoot?.querySelector('#canvas');
+                if (avatar.layers?.length || canvas?.childElementCount) continue;
+                avatar.load(saved.payload, saved.config);
             }
-            let saved = avatarPayloads.get(avatar);
+        }
+
+        function scheduleAvatarCheck(avatar) {
+            pendingAvatarChecks.add(avatar);
+            if (!avatarCheckTimer) avatarCheckTimer = setTimeout(flushAvatarChecks, 0);
+        }
+
+        function adaptAvatar(avatar) {
+            patchAvatarLoad(Object.getPrototypeOf(avatar));
+            let saved = avatarStates.get(avatar);
             const host = avatar.getRootNode()?.host;
             if (!saved && host?.biliAvatar === avatar && host.data?.member) {
-                saved = { payload: host.avatarPayload, config: avatar.config || { baseSize: 48, isFloat: true, lazyload: true } };
-                if (saved.payload) avatarPayloads.set(avatar, saved);
+                saved = { payload: host.avatarPayload, config: avatar.config || { baseSize: 48, isFloat: true, lazyload: true }, dirty: true, checked: false };
+                if (saved.payload) avatarStates.set(avatar, saved);
             }
-            if (saved?.payload && !avatar.loaded) avatar.load(saved.payload, saved.config);
+            if (saved?.payload && saved.dirty && !avatar.loaded) {
+                if (saved.checked) avatar.load(saved.payload, saved.config);
+                else {
+                    saved.checked = true;
+                    scheduleAvatarCheck(avatar);
+                }
+            }
         }
 
         function adaptComments(comments) {
-            if (!commentGetListPatched) {
-                const proto = Object.getPrototypeOf(comments);
+            const proto = Object.getPrototypeOf(comments);
+            if (!patchedCommentProtos.has(proto)) {
                 const getList = proto.getList;
                 if (typeof getList === 'function') {
                     const compatibleGetList = function () {
@@ -105,7 +148,7 @@
                         });
                     };
                     proto.getList = compatibleGetList;
-                    commentGetListPatched = true;
+                    patchedCommentProtos.add(proto);
                 }
             }
             if (comments.__bctrLoadPreparing || comments.__bctrLoadPrepared || !comments.updateComplete || typeof comments.addLoadEvent !== 'function') return;
@@ -2665,12 +2708,16 @@
         if (layoutEnabled && (!getPanel() || movesPending) && ensurePanel()) syncPanelContents();
     });
 
+    const URGENT_ROUTE_SELECTOR = `#mirror-vdcon, #${CONFIG.panelId}, #${CONFIG.tabIntroId}, #${CONFIG.tabCommentId}, .left-container, .right-container, #playerWrap, #commentapp, bili-comments`;
     function isUrgentRouteNode(node) {
         if (node.nodeType !== 1) return false;
-        return node.id === 'mirror-vdcon' || node.id === 'playerWrap' || node.id === 'commentapp'
+        if (node.id === 'mirror-vdcon' || node.id === CONFIG.panelId
+            || node.id === CONFIG.tabIntroId || node.id === CONFIG.tabCommentId
+            || node.id === 'playerWrap' || node.id === 'commentapp'
             || node.localName === 'bili-comments'
-            || node.classList.contains('left-container') || node.classList.contains('right-container')
-            || !!node.querySelector('#mirror-vdcon, .left-container, .right-container, #playerWrap, #commentapp, bili-comments');
+            || node.classList.contains('left-container') || node.classList.contains('right-container')) return true;
+        return (node.id === 'app' || node === document.body || node === document.documentElement
+            || node.classList.contains('bili-video-page')) && !!node.querySelector(URGENT_ROUTE_SELECTOR);
     }
 
     function routeMutationIsUrgent(records) {
@@ -2691,7 +2738,7 @@
                 if (!movesPending) {
                     clearTimeout(pendingScanTimer);
                     pendingScanTimer = 0;
-                    checkRouteAndShell();
+                    if (routeMutationIsUrgent(records)) checkRouteAndShell();
                     return;
                 }
                 const elapsed = performance.now() - lastPendingScanAt;

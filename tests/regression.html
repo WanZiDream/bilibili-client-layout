@@ -75,7 +75,7 @@
       this.dataset.disconnects = '0';
     }
     load(payload, config) {
-      this.loaded = true;
+      this.loaded = !payload.lazy;
       this.config = config;
       this.dataset.loadCalls = String(Number(this.dataset.loadCalls) + 1);
       this.textContent = payload.face;
@@ -422,6 +422,54 @@
       loaded: avatar.loaded,
       loadCalls: avatar.dataset.loadCalls
     });
+    const lazyAvatar = new (customElements.get('bili-avatar'))();
+    comments.shadowRoot.appendChild(lazyAvatar);
+    lazyAvatar.load({ face: 'lazy-avatar', lazy: true }, { baseSize: 48, isFloat: true, lazyload: true });
+    await wait(50);
+    assert(lazyAvatar.dataset.loadCalls === '1', 'basic: normal lazy avatar load is not duplicated', {
+      loadCalls: lazyAvatar.dataset.loadCalls
+    });
+    lazyAvatar.remove();
+    comments.shadowRoot.appendChild(lazyAvatar);
+    await waitFor(() => lazyAvatar.dataset.loadCalls === '2' && lazyAvatar.textContent === 'lazy-avatar');
+    assert(lazyAvatar.dataset.loadCalls === '2' && lazyAvatar.textContent === 'lazy-avatar', 'basic: lazy avatar reloads only after disconnection', {
+      loadCalls: lazyAvatar.dataset.loadCalls,
+      text: lazyAvatar.textContent
+    });
+    lazyAvatar.remove();
+    const fallbackAvatar = new (customElements.get('bili-avatar'))();
+    const fallbackCanvas = document.createElement('div');
+    let fallbackLoads = 0;
+    fallbackAvatar.load = (payload) => {
+      fallbackLoads++;
+      fallbackAvatar.loaded = false;
+      fallbackAvatar.textContent = payload.face;
+      fallbackAvatar.canvasElement = fallbackCanvas;
+      if (!fallbackCanvas.firstChild) fallbackCanvas.appendChild(document.createElement('span'));
+    };
+    const previousBiliAvatar = comments.biliAvatar;
+    const previousAvatarPayload = comments.avatarPayload;
+    const previousCommentData = comments.data;
+    comments.biliAvatar = fallbackAvatar;
+    comments.avatarPayload = { face: 'fallback-avatar' };
+    comments.data = { member: {} };
+    comments.shadowRoot.appendChild(fallbackAvatar);
+    fallbackAvatar.load(comments.avatarPayload, { baseSize: 48, isFloat: true, lazyload: true });
+    await wait(50);
+    assert(fallbackLoads === 1, 'basic: host-data fallback does not duplicate a rendered lazy avatar', {
+      fallbackLoads
+    });
+    fallbackAvatar.remove();
+    comments.shadowRoot.appendChild(fallbackAvatar);
+    await waitFor(() => fallbackLoads === 2 && fallbackAvatar.textContent === 'fallback-avatar');
+    assert(fallbackLoads === 2 && fallbackAvatar.textContent === 'fallback-avatar', 'basic: host-data fallback restores a disconnected avatar', {
+      fallbackLoads,
+      text: fallbackAvatar.textContent
+    });
+    fallbackAvatar.remove();
+    comments.biliAvatar = previousBiliAvatar;
+    comments.avatarPayload = previousAvatarPayload;
+    comments.data = previousCommentData;
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
     assert(document.querySelector('video').dataset.currentTime === '5', 'basic: arrow key seeks video');
     assert(document.querySelector('.bctr-tab.active').dataset.tab === 'comment', 'basic: arrow key keeps comment tab');
