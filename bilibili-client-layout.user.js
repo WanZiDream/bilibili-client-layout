@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         B站客户端双栏布局（评论区移到右侧，边看边刷评）
 // @namespace    https://github.com/WanZiDream/bilibili-client-layout
-// @version      1.4.8
-// @description  把B站视频页改成客户端式单屏双栏，可拖拽调宽、边看边评；鼠标停在画面上滚轮可调音量（全屏/网页全屏时播放器的一切都交还B站自带）。
+// @version      1.5.0
+// @description  把B站视频页改成客户端式单屏双栏，可拖拽调宽、边看边评；顶栏可显隐；鼠标停在画面上滚轮可调音量（全屏/网页全屏时播放器的一切都交还B站自带）。
 // @author       0WanZi
 // @license      MIT
 // @match        *://www.bilibili.com/video/*
@@ -166,7 +166,6 @@
             if (node.nodeType !== 1) return;
             if (node.localName === 'bili-avatar') adaptAvatar(node);
             else if (node.localName === 'bili-comments') adaptComments(node);
-            else if (node.localName === 'bili-comment-action-buttons-renderer') node.style.whiteSpace = 'nowrap';
             if (node.shadowRoot && (node.localName === 'bili-comments' || node.localName.includes('comment'))) observe(node.shadowRoot);
             for (const child of node.children) scan(child);
         }
@@ -242,13 +241,7 @@
             // 右栏面板宽度占 #mirror-vdcon 内容宽度的百分比
             defaultRightPercent: 25,
             minRightPercent: 16,
-            maxRightPercent: 50,
-            // 面板滚动条样式：
-            //   overlay     = 只留一根自绘浮动滑块，无轨道无占位（默认）
-            //   transparent = 系统细滚动条 + 透明轨道（仍占约10px宽）
-            //   hidden      = 完全隐藏
-            //   native      = 浏览器默认
-            scrollbarMode: 'overlay'
+            maxRightPercent: 50
         },
         // 播放器画面内滚轮调音量；全屏时交给播放器原生行为。
         wheelVolume: {
@@ -274,8 +267,13 @@
     // 左右栏选择器在宽度样式与布局样式里各出现多次（视频页/列表页两种形态），拼一次复用
     const LEFT_SEL = `${CONFIG.leftContainerSelector}, ${CONFIG.playlistLeftContainerSelector}`;
     const RIGHT_SEL = `${CONFIG.rightContainerSelector}, ${CONFIG.playlistRightContainerSelector}`;
+    const NATIVE_HEADER_SELECTOR = '#biliMainHeader, .bili-header, #internationalHeader';
+    const CUSTOM_HEADER_SELECTOR = '.custom-navbar'; // Bilibili-Evolved 自定义顶栏根节点
+    const HEADER_SELECTOR = `${NATIVE_HEADER_SELECTOR}, ${CUSTOM_HEADER_SELECTOR}`;
+    const HEADER_OFFSET_VAR = '--bctr-header-offset';
 
     let layoutEnabled = GM_getValue('clientLayout', true) !== false; // 客户端双栏布局开关
+    let showHeader = GM_getValue('showHeader', false) === true;      // 显示B站顶栏（默认隐藏，保持沉浸布局）
     let rememberTab = GM_getValue('rememberTab', false) === true;   // 记住上次页签（默认关，保持"默认评论"）
     let activeTab = (rememberTab && GM_getValue('activeTab', '') === 'intro') ? 'intro' : 'comment';
     let rightPercent = Number(GM_getValue('rightWidthPercent', CONFIG.styleSettings.defaultRightPercent));
@@ -292,9 +290,14 @@
     let lastNudgedCommentApp = null;
     let lastNudgedCommentRoute = '';
     let geoDirty = true;           // 几何脏标记：尺寸变化后才重新量手柄位置/滚动条
+    let headerOffset = 0;          // B站顶栏当前占用的顶部高度（仅显示顶栏时 > 0）
+    let headerEls = [];            // 已发现的顶栏元素（用于 ResizeObserver 与晚挂载检测）
     // SPA 路由指纹：path/search 分开存，直接比较两个字段，省掉每秒一次的字符串拼接
     let lastRoutePath = '', lastRouteSearch = '';
     let routeShellPending = false;
+    let routeShellInPlace = false; // 同壳过渡中：B站只是原地换内容，面板保持现状
+    // 面板当前挂靠的页面壳（同壳判定用；每次成功搬移后刷新）
+    const lastRouteShell = { vdcon: null, left: null, right: null };
     let routeOldVdcon = null;
     let routeOldLeft = null;
     let routeOldRight = null;
@@ -309,15 +312,16 @@
     let shellDeadline = 0;      // 兜底截止时间戳（0 = 未开始计时）
     let shellHardDeadline = 0;  // 终极截止：到点后只搬简介，不碰 #commentapp
     let movesPending = false; // 是否正处在"等补全、暂不搬节点"的状态
-    // 补全完成前【不能往B站的容器里插任何节点】（面板已改挂 body），⇄ 按钮/拖拽手柄也要等
+    // 补全完成前【不能往B站的容器里插任何节点】（面板已改挂 body）；拖拽手柄须等补全（见 syncDragHandle）。
+    // ⇄ 按钮双栏下挂在自建面板的页签栏（非B站容器），不往B站容器插节点，故无需此守卫。
     let shellInjectionOk = false;
-    // 滚轮调音量：开关/步长/提示条都能在脚本菜单里改
+    // 滚轮调音量：开关/步长可在脚本菜单里改；画面中央提示固定开启
     let wheelVolumeEnabled = GM_getValue('wheelVolume', true) !== false;
-    let wheelVolumeOsd = GM_getValue('wheelVolumeOsd', true) !== false;
     let wheelVolumeStep = normalizeWheelStep(GM_getValue('wheelVolumeStep', CONFIG.wheelVolume.defaultStep));
     let wheelAccum = 0;      // 触控板/惯性滚动累积的 deltaY：不够一格先攒着，方向反转立刻清零
     let wheelOsdEl = null;   // 中央音量提示条（懒建；被B站吞掉会自动重建）
     let wheelOsdV = -1;      // 提示条里已写入的音量，值没变就不重写文本
+    let wheelOsdPos = null;  // 提示条中心坐标缓存：几何变化时作废，免得每格滚轮都读一次矩形
     let wheelOsdTimer = 0;
     // 常用节点缓存：体检每秒都会用到，缓存后常态零查询（B站换掉节点时 isConnected=false 会自动重查）
     const nodeCache = {
@@ -428,7 +432,7 @@
 
     // 只有完整左右栏和播放器锚点同时存在时才接管页面；模板变化时保留B站原布局，避免锁死滚动。
     function layoutCanApply() {
-        if (routeShellPending && getVdcon() === routeOldVdcon) return false;
+        if (routeShellPending && !routeShellInPlace && getVdcon() === routeOldVdcon) return false;
         const left = getLeftContainer();
         return !!(getVdcon() && left && getRightContainer() && left.querySelector('#playerWrap'));
     }
@@ -492,35 +496,6 @@
         resetNodeMiss();     // 负缓存一起作废：新页面可能立刻就有这些节点
     }
 
-    // 面板滚动条样式：overlay / transparent / hidden / native（旧版本的 hideScrollbar 开关自动迁移）
-    // GM_getValue 是跨沙箱同步调用，而这个函数在滚动热路径上每秒被调几十次，必须缓存。
-    // 用 null 作为"未初始化"哨兵：normalizeScrollbarMode 保证不会返回 null/undefined。
-    const SCROLLBAR_MODES = ['overlay', 'transparent', 'hidden', 'native'];
-    const SCROLLBAR_LABELS = {
-        overlay:     '仅一根浮动滑块（无轨道、不占位）',
-        transparent: '系统细滚动条 + 透明轨道',
-        hidden:      '完全隐藏',
-        native:      '浏览器默认'
-    };
-    let scrollbarModeCache = null;
-
-    function normalizeScrollbarMode(m) {
-        return SCROLLBAR_MODES.indexOf(m) !== -1 ? m : CONFIG.styleSettings.scrollbarMode;
-    }
-
-    function getScrollbarMode() {
-        if (scrollbarModeCache === null) {
-            scrollbarModeCache = normalizeScrollbarMode(GM_getValue('scrollbarMode', ''));
-        }
-        return scrollbarModeCache;
-    }
-
-    function setScrollbarMode(m) {
-        scrollbarModeCache = normalizeScrollbarMode(m);
-        GM_setValue('scrollbarMode', scrollbarModeCache);
-        return scrollbarModeCache;
-    }
-
     /* ================= 样式 ================= */
 
     // 三个 <style> 元素共用这一个入口：不存在（或被B站重渲染删掉）时才新建
@@ -570,45 +545,110 @@
     }
 
     // 手柄位置 / 滚动条几何都靠这个标记按需重算，取代"每秒读一次布局"
-    function markGeometryDirty() { geoDirty = true; }
+    function markGeometryDirty() { geoDirty = true; wheelOsdPos = null; }
+
+    // 几何刷新统一入口。positionHandle 自带 layoutEnabled 守卫，故此处不再重复判断。
+    function refreshGeometry() {
+        geoDirty = true;
+        wheelOsdPos = null;
+        if (!isDragging) positionHandle();
+        updateOverlayScrollbar();
+    }
+
+    function getHeaderElements() {
+        const current = Array.from(document.querySelectorAll(HEADER_SELECTOR));
+        if (current.length === headerEls.length && current.every((el, i) => el === headerEls[i])) {
+            return headerEls;
+        }
+        headerEls = current;
+        return headerEls;
+    }
+
+    function setHeaderOffset(px) {
+        px = Math.max(0, Math.round(px));
+        if (px === headerOffset) return;
+        headerOffset = px;
+        document.documentElement.style.setProperty(HEADER_OFFSET_VAR, px + 'px');
+    }
+
+    function isHeaderVisible(el) {
+        if (!el.isConnected) return false;
+        const computed = getComputedStyle(el);
+        return computed.display !== 'none' && computed.visibility !== 'hidden';
+    }
+
+    function visibleHeaderBottom(els) {
+        let bottom = 0;
+        for (const el of els) {
+            if (!isHeaderVisible(el)) continue;
+            const rect = el.getBoundingClientRect();
+            if (rect.height > 0 && rect.bottom > bottom) bottom = rect.bottom;
+        }
+        return bottom;
+    }
+
+    // 只按顶栏实际可见的底边计算占位，不写死B站顶栏高度；B站模板或缩放变化时自动跟随。
+    function syncHeaderOffset() {
+        if (!layoutEnabled || !showHeader) {
+            setHeaderOffset(0);
+            return;
+        }
+        const headers = getHeaderElements();
+        // Bilibili-Evolved 自定义顶栏替换原生栏时，原生 .bili-header 可能仍保留占位；
+        // 自定义顶栏可见时以它为准，避免把旧的 64px 原生占位算进偏移。
+        const custom = headers.filter((el) => el.matches(CUSTOM_HEADER_SELECTOR));
+        const customBottom = visibleHeaderBottom(custom);
+        const bottom = customBottom > 0 ? customBottom : visibleHeaderBottom(headers);
+        setHeaderOffset(Math.min(bottom, window.innerHeight));
+    }
+
+    // 顶栏自身尺寸变化单独观察：拖拽左右栏宽度时不重复测量顶栏。
+    const headerResizeSync = coalesceRaf(() => {
+        const before = headerOffset;
+        syncHeaderOffset();
+        if (headerOffset === before) return;
+        refreshGeometry();
+        if (layoutEnabled && layoutCanApply()) updatePlayerLayout(false);
+    });
 
     // ResizeObserver 事件驱动更新几何；换容器时重新观察，避免持有旧节点。
     let layoutRO = null;
-    let observedVdcon = null, observedRight = null, observedLeft = null, observedPlayer = null;
+    let headerRO = null;
+    const observed = { vdcon: null, right: null, left: null, player: null };
+    let observedHeaders = [];
+
+    // 换观察目标：旧节点解绑、新节点绑定，目标没变就什么都不做。
+    function retargetObserved(key, el) {
+        if (observed[key] === el) return;
+        if (observed[key]) { try { layoutRO.unobserve(observed[key]); } catch (e) {} }
+        observed[key] = el;
+        if (el) { try { layoutRO.observe(el); } catch (e) {} }
+    }
 
     function syncLayoutObservers() {
         if (!window.ResizeObserver) return;
         if (!layoutRO) {
             layoutRO = new ResizeObserver(coalesceRaf(() => {
-                geoDirty = true;
-                if (layoutEnabled && !isDragging) positionHandle();
-                if (getScrollbarMode() === 'overlay') updateOverlayScrollbar();
+                refreshGeometry();
                 if (layoutEnabled && layoutCanApply()) updatePlayerLayout(false);
             }));
         }
-        const vdcon = getVdcon();
-        if (vdcon !== observedVdcon) {
-            if (observedVdcon) { try { layoutRO.unobserve(observedVdcon); } catch (e) {} }
-            observedVdcon = vdcon;
-            if (vdcon) { try { layoutRO.observe(vdcon); } catch (e) {} }
+        if (!headerRO) headerRO = new ResizeObserver(() => headerResizeSync());
+        retargetObserved('vdcon', getVdcon());
+        retargetObserved('right', getRightContainer());
+        retargetObserved('left', getLeftContainer());
+        retargetObserved('player', observed.left && observed.left.querySelector('#playerWrap'));
+        const headers = (layoutEnabled && showHeader) ? getHeaderElements() : [];
+        for (let i = observedHeaders.length - 1; i >= 0; i--) {
+            const el = observedHeaders[i];
+            if (headers.indexOf(el) !== -1) continue;
+            try { headerRO.unobserve(el); } catch (e) {}
+            observedHeaders.splice(i, 1);
         }
-        const right = getRightContainer();
-        if (right !== observedRight) {
-            if (observedRight) { try { layoutRO.unobserve(observedRight); } catch (e) {} }
-            observedRight = right;
-            if (right) { try { layoutRO.observe(right); } catch (e) {} }
-        }
-        const left = getLeftContainer();
-        if (left !== observedLeft) {
-            if (observedLeft) { try { layoutRO.unobserve(observedLeft); } catch (e) {} }
-            observedLeft = left;
-            if (left) { try { layoutRO.observe(left); } catch (e) {} }
-        }
-        const player = left && left.querySelector('#playerWrap');
-        if (player !== observedPlayer) {
-            if (observedPlayer) { try { layoutRO.unobserve(observedPlayer); } catch (e) {} }
-            observedPlayer = player;
-            if (player) { try { layoutRO.observe(player); } catch (e) {} }
+        for (const el of headers) {
+            if (observedHeaders.indexOf(el) !== -1) continue;
+            observedHeaders.push(el);
+            try { headerRO.observe(el); } catch (e) {}
         }
     }
 
@@ -749,8 +789,6 @@
                 opacity: 0;
                 transition: opacity 0.15s ease, transform 0.15s ease;
             }
-            /* 全屏 / 网页全屏下的音量指示由B站自带，脚本在那里不接管滚轮，
-               所以没有"全屏宿主"那套 absolute + 50% 居中的样式了 */
             #${CONFIG.wheelVolume.osdId}.show {
                 opacity: 1;
                 transform: translate(-50%, -50%) scale(1);
@@ -783,13 +821,13 @@
                 border: 0 !important;
                 transform: none !important;`;
 
-        const scrollbarMode = getScrollbarMode();
         // 两个页签各自的滚动容器：简介页签仍是 .bctr-tabbody；评论页签的滚动器是里面的
         // #commentapp（见布局里 #commentapp 那段注释：滚动容器让给了B站评论组件）。
         const scrollTargets = [
             `#${CONFIG.panelId} .bctr-tabbody`,
             `#${CONFIG.tabCommentId} > #commentapp`
         ];
+        // 原生滚动条完全隐藏（不占位），统一由自绘浮动滑块指示位置。
         // 标准属性（Chromium 121+/Firefox）与 ::-webkit-scrollbar 二选一：
         // 新内核只要声明了 scrollbar-width / scrollbar-color 就会忽略 -webkit- 伪元素，
         // 所以两套都写上——新内核走标准属性，老内核走 -webkit- 兜底。
@@ -804,43 +842,21 @@
                 scrollbar-color: rgba(140, 140, 140, 0.45) transparent !important;
             }
         `).join('');
-        let scrollbarCss = '';
-        if (scrollbarMode === 'overlay') {
-            // 原生滚动条完全隐藏（不占位），改由自绘浮动滑块指示位置
-            scrollbarCss = hideNative + innerTransparent;
-        } else if (scrollbarMode === 'hidden') {
-            scrollbarCss = hideNative;
-        } else if (scrollbarMode === 'transparent') {
-            /* 透明底：只留一根半透明细滑块，轨道/角落全透明，深浅色主题都不突兀 */
-            scrollbarCss = scrollTargets.map((s) => `
-                ${s} {
-                    scrollbar-width: thin !important;
-                    scrollbar-color: rgba(140, 140, 140, 0.45) transparent !important;
-                }
-                ${s}::-webkit-scrollbar {
-                    width: 8px;
-                    height: 8px;
-                    background: transparent;
-                }
-                ${s}::-webkit-scrollbar-track,
-                ${s}::-webkit-scrollbar-track-piece,
-                ${s}::-webkit-scrollbar-corner {
-                    background: transparent;
-                    border: none;
-                }
-                ${s}::-webkit-scrollbar-thumb {
-                    background-color: rgba(140, 140, 140, 0.45);
-                    border-radius: 4px;
-                    background-clip: padding-box;
-                }
-                ${s}::-webkit-scrollbar-thumb:hover {
-                    background-color: rgba(251, 114, 153, 0.75);
-                }
-            `).join('') + innerTransparent;
-        }
+        const scrollbarCss = hideNative + innerTransparent;
         const hiddenLeftInfo = CONFIG.introMovesFromLeft.map((sel) =>
             `${CONFIG.leftContainerSelector} > ${sel},\n            ${CONFIG.playlistLeftContainerSelector} > ${sel}`
         ).join(',\n            ');
+        const headerTop = `var(${HEADER_OFFSET_VAR}, 0px)`;
+        const viewportHeight = `calc(100vh - ${headerTop})`;
+        const headerHideCss = showHeader ? '' : `
+            /* 客户端式沉浸：隐藏B站顶栏（logo/导航/搜索），播放器从屏幕最顶端开始；
+               同时隐藏 Bilibili-Evolved 自定义顶栏及其加载骨架 */
+            ${HEADER_SELECTOR} {
+                display: none !important;
+            }
+            body.custom-navbar-loading::after {
+                display: none !important;
+            }`;
 
         layoutStyleEl.textContent = `
             /* 单屏化：整页不滚动，像客户端一样一屏放下；
@@ -857,10 +873,7 @@
                 padding: 0 !important;
                 border: 0 !important;
             }
-            /* 客户端式沉浸：隐藏B站顶栏（logo/导航/搜索），播放器从屏幕最顶端开始 */
-            #biliMainHeader, .bili-header, #internationalHeader {
-                display: none !important;
-            }
+            ${headerHideCss}
             /* 单屏布局下播放器永远在视口内，B站的"迷你播放器"浮窗入口没有意义，直接隐藏 */
             .mini-player-window, .mini-player-window-icon {
                 display: none !important;
@@ -871,9 +884,9 @@
             ${CONFIG.vdconSelector} {
                 position: fixed !important;
                 left: 0 !important;
-                top: 0 !important;
-                height: 100vh !important;
-                max-height: 100vh !important;
+                top: ${headerTop} !important;
+                height: ${viewportHeight} !important;
+                max-height: ${viewportHeight} !important;
                 overflow: hidden !important;
                 margin: 0 !important;
                 padding: 0 !important;
@@ -897,10 +910,11 @@
             }
             /* 左栏：只留播放器，铺满视口高度；内/外边距清零，避免栏本身留出黑缝 */
             ${LEFT_SEL} {
-                height: 100vh !important;
-                max-height: 100vh !important;
+                height: ${viewportHeight} !important;
+                max-height: ${viewportHeight} !important;
                 overflow: hidden !important;
                 position: relative !important;
+                top: 0 !important;
                 margin: 0 !important;
                 padding: 0 !important;
                 border: 0 !important;
@@ -916,8 +930,8 @@
                 pointer-events: none !important;
             }
             #playerWrap {
-                height: 100vh !important;
-                max-height: 100vh !important;
+                height: 100% !important;
+                max-height: 100% !important;
                 width: 100% !important;
                 margin: 0 !important;
                 padding: 0 !important;
@@ -968,10 +982,11 @@
                注意：B站给 right-container / right-container-inner 设了 pointer-events:none，
                必须显式恢复 auto，否则面板点击穿透、滚轮也无法滚动评论 */
             ${RIGHT_SEL} {
-                height: 100vh !important;
-                max-height: 100vh !important;
+                height: ${viewportHeight} !important;
+                max-height: ${viewportHeight} !important;
                 overflow: hidden !important;
                 position: relative !important;
+                top: 0 !important;
                 margin-left: 0 !important;
                 pointer-events: auto !important;
             }
@@ -982,9 +997,9 @@
             /* 面板本体：悬浮在 #app 之外（见 ensurePanel），盖在右栏位置上 */
             #${CONFIG.panelId} {
                 position: fixed !important;
-                top: 0;
+                top: ${headerTop};
                 right: 0;
-                height: 100vh;
+                height: ${viewportHeight};
                 box-sizing: border-box;
                 display: flex;
                 flex-direction: column;
@@ -1030,6 +1045,10 @@
                 color: #fb7299;
                 border-bottom-color: #fb7299;
                 font-weight: 600;
+            }
+            #${CONFIG.tabbarId} .comment-toggle-btn {
+                align-self: center;
+                margin-left: auto;
             }
             #${CONFIG.panelId} .bctr-tabbody {
                 flex: 1 1 auto;
@@ -1109,6 +1128,11 @@
                 margin: 8px 0 0 !important;
                 padding: 0 !important;
                 border: none !important;
+            }
+            /* 合集/播放列表：保留原生 16px 左右内边距，避免内部 -16px 外边距把列表拉到面板边缘 */
+            #${CONFIG.tabIntroId} .video-pod {
+                box-sizing: border-box !important;
+                padding: 0 16px 8px !important;
             }
             /* /list/ 页的播放列表（稍后再看/收藏夹）：外层去掉B站按右栏算的左右内边距，
                内层 .action-list 保留它自己的滚动条——它靠滚到首/尾的锚点加载上一页/下一页，
@@ -1252,10 +1276,10 @@
                 bar.addEventListener('keydown', (e) => {
                     if (e.key !== 'Home' && e.key !== 'End') return;
                     const tabs = Array.from(bar.querySelectorAll('.bctr-tab'));
-                    if (!tabs.length) return;
+                    const current = e.target.closest('.bctr-tab');
+                    if (!tabs.length || !current) return;
                     e.preventDefault();
-                    let i = tabs.indexOf(e.target.closest('.bctr-tab'));
-                    if (i < 0) i = activeTab === 'intro' ? 0 : 1;
+                    let i = tabs.indexOf(current);
                     if (e.key === 'Home') i = 0;
                     else i = tabs.length - 1;
                     switchTab(tabs[i].getAttribute('data-tab'));
@@ -1293,10 +1317,15 @@
         trackedMoves.length = 0;
         const scope = getVdcon();
         if (gate.intro) {
-            removeWaitHint(getTabIntro());
+            removeWaitHint(intro);
             for (const sel of introSelectors) {
-                const node = scope ? scope.querySelector(sel) : null;
+                // 壳里找新节点；找不到再看面板里是否已有（原地换视频时节点没动过）
+                const node = (scope && scope.querySelector(sel)) || intro.querySelector(sel);
                 if (!node) continue;                     // 这个视频没有该信息块
+                if (node.parentNode === intro) {         // 已在面板：重新登记，避免体检误判不健康而每秒全扫
+                    trackedMoves.push({ node, target: intro });
+                    continue;
+                }
                 // 已经在面板里的节点（含被搬进来的外壳的后代）不再单独搬一次：
                 // /video/ 页 #danmukuBox 就在 .video-pod-above-modules 内部，
                 // 再搬一次会把它从外壳里撕出来，外壳自己的折叠/吸附逻辑就废了。
@@ -1304,6 +1333,9 @@
                 moveNodeInto(node, intro);
                 trackedMoves.push({ node, target: intro });
             }
+            lastRouteShell.vdcon = scope;
+            lastRouteShell.left = getLeftContainer();
+            lastRouteShell.right = getRightContainer();
         }
         if (gate.comment) {
             const commentApp = gate.commentApp;
@@ -1345,12 +1377,10 @@
         return { intro: false, comment: false, commentApp: ca };
     }
 
-    // 有没有"B站正在加载评论组件"的迹象（脚本标签 / 全局构造器 / 自定义元素）
+    // 有没有"B站正在加载评论组件"的迹象。隔离世界读不到主世界的 BiliComments / customElements，
+    // 只有 script 标签检测跨世界有效（DOM 共享），故只认这一条。
     function commentComponentComing() {
-        if (window.BiliComments || window.bbComment) return true;
-        if (window.customElements && customElements.get('bili-comments')) return true;
-        if (document.querySelector('script[src*="commentpc/"]')) return true;
-        return false;
+        return !!document.querySelector('script[src*="commentpc/"]');
     }
 
     // 当前壳里的评论容器优先；已经搬进面板的容器只在壳里没有容器时作为兜底。
@@ -1822,13 +1852,11 @@
     }
 
     // 高频滚动/resize 合帧计算，避免每个事件都同步读布局。
-    // 非 overlay 模式的判定放在 updateOverlayScrollbar 内部（它会顺手清掉 .show），这里只管合帧。
     const scheduleOverlayUpdate = coalesceRaf(() => updateOverlayScrollbar(false));
 
     function showSbThumb() {
         const track = document.getElementById(CONFIG.sbTrackId);
         if (!track) return;
-        if (getScrollbarMode() !== 'overlay') return;
         track.classList.add('show');
         clearTimeout(sbIdleTimer);
         sbIdleTimer = setTimeout(() => {
@@ -1846,7 +1874,6 @@
         const track = document.getElementById(CONFIG.sbTrackId);
         const thumb = document.getElementById(CONFIG.sbThumbId);
         if (!track || !thumb) return;
-        if (getScrollbarMode() !== 'overlay') { track.classList.remove('show'); return; }
 
         const body = getActiveScroller();
         if (!body) { track.classList.remove('show'); return; }
@@ -2187,7 +2214,6 @@
        只服务非全屏场景——全屏 / 网页全屏下脚本不接管滚轮，音量指示由B站自带的负责，
        所以提示条固定挂 body、按播放器盒子居中即可，不需要"全屏宿主"那套切换。 */
     function showVolumeOsd(percent) {
-        if (!wheelVolumeOsd) return;
         if (!wheelOsdEl || !wheelOsdEl.isConnected) {
             wheelOsdEl = document.createElement('div');
             wheelOsdEl.id = CONFIG.wheelVolume.osdId;
@@ -2199,11 +2225,16 @@
             wheelOsdV = percent;
             wheelOsdEl.textContent = (percent === 0 ? '🔇 ' : '🔊 ') + percent + '%';
         }
-        const box = getPlayerContainer() || document.getElementById('playerWrap');
-        if (box) {
-            const r = box.getBoundingClientRect();
-            wheelOsdEl.style.left = Math.round(r.left + r.width / 2) + 'px';
-            wheelOsdEl.style.top = Math.round(r.top + r.height / 2) + 'px';
+        if (!wheelOsdPos) {
+            const box = getPlayerContainer() || document.getElementById('playerWrap');
+            if (box) {
+                const r = box.getBoundingClientRect();
+                wheelOsdPos = { left: Math.round(r.left + r.width / 2), top: Math.round(r.top + r.height / 2) };
+            }
+        }
+        if (wheelOsdPos) {
+            wheelOsdEl.style.left = wheelOsdPos.left + 'px';
+            wheelOsdEl.style.top = wheelOsdPos.top + 'px';
         }
         wheelOsdEl.classList.add('show');
         clearTimeout(wheelOsdTimer);
@@ -2217,10 +2248,27 @@
 
     /* ================= 布局开关 ================= */
 
+    function setShowHeader(on, persist) {
+        showHeader = !!on;
+        buildLayoutStyle();
+        syncHeaderOffset();
+        syncLayoutObservers();
+        markGeometryDirty();
+        updateOverlayScrollbar();
+        if (layoutEnabled) {
+            updatePlayerLayout(true);
+            scheduleFollowUpResizes();
+        }
+        if (persist) GM_setValue('showHeader', showHeader);
+        log('顶栏:', showHeader ? '显示' : '隐藏');
+    }
+
     function setLayoutEnabled(on, persist) {
         layoutEnabled = !!on;
         if (!layoutEnabled) layoutGraceUntil = 0;
         buildLayoutStyle();
+        syncHeaderOffset();
+        syncLayoutObservers();
         applyWidths();
         if (layoutEnabled) {
             ensurePanel();
@@ -2228,6 +2276,7 @@
         } else {
             teardownPanel();
         }
+        createToggleButton();   // 客户端布局在页签栏右上角；原布局回到B站工具条
         syncDragHandle();   // 关闭布局时手柄一并撤掉，别在B站原布局上留一条隐形拖拽带
         syncToggleButtonState(toggleBtn);
         markGeometryDirty();
@@ -2416,44 +2465,56 @@
         btn.setAttribute('aria-pressed', layoutEnabled ? 'true' : 'false');
     }
 
-    // 按钮常驻，但 /video/ 与 /list/ 的挂载点不同；
-    // 用 dataset.pageType 记录按钮属于哪一类页面，SPA 切换后若类型不匹配就重建，
-    // 避免按钮遗留在上一页面的工具栏里错位。
+    // 按钮常驻：客户端布局挂在页签栏右上角；B站原布局挂在视频工具条，
+    // 否则切回原布局后没有入口再切回来。/video/ 与 /list/ 的工具条挂载点不同。
     function createToggleButton() {
         const pageType = isListPage() ? 'list' : 'video';
-        if (toggleBtn && toggleBtn.isConnected) {
-            if (toggleBtn.dataset.pageType === pageType) return;
-            toggleBtn.remove();               // 页面类型变了（/video/ ↔ /list/），换挂载点重建
-            toggleBtn = null;
-        }
-        // 补全完成前不往B站工具栏里插按钮；原布局下不需要等（按钮是切回来的唯一入口）
-        if (layoutEnabled && !shellInjectionOk) return;
+        let mount;
+        let mountKey;
+        let mountInBar = false;
 
-        // 挂载点也缓存：每秒一次 querySelector 换成引用比较
-        let mount = nodeCache.toggleMount;
-        if (!mount || !mount.isConnected || nodeCache.toggleMountType !== pageType) {
-            // 不存在的挂载点走负缓存，避免体检反复查询。
-            if (nodeCache.toggleMountType === pageType && !mount && missCooling('toggleMount')) return;
-            const isList = pageType === 'list';
-            mount = document.querySelector(
-                isList ? CONFIG.playlistToolbarRightSelector : CONFIG.toolbarRightSelector);
-            // /list/ 页没有右侧组，挂到工具条本体末尾（靠 margin-left:auto 贴右）
-            nodeCache.toggleMountInBar = !mount;
-            if (!mount) {
+        if (layoutEnabled) {
+            const panel = getPanel();
+            mount = panel && panel.querySelector('#' + CONFIG.tabbarId);
+            if (!mount) return;               // 面板还没建好，建好后 syncPanelContents 会再调
+            mountKey = 'panel';
+        } else {
+            mountKey = pageType;
+            // 挂载点也缓存：每秒一次 querySelector 换成引用比较
+            mount = nodeCache.toggleMount;
+            if (!mount || !mount.isConnected || nodeCache.toggleMountType !== pageType) {
+                // 不存在的挂载点走负缓存，避免体检反复查询。
+                if (nodeCache.toggleMountType === pageType && !mount && missCooling('toggleMount')) return;
+                const isList = pageType === 'list';
                 mount = document.querySelector(
-                    isList ? CONFIG.playlistToolbarSelector : CONFIG.toolbarSelector);
+                    isList ? CONFIG.playlistToolbarRightSelector : CONFIG.toolbarRightSelector);
+                // /list/ 页没有右侧组，挂到工具条本体末尾（靠 margin-left:auto 贴右）
+                nodeCache.toggleMountInBar = !mount;
+                if (!mount) {
+                    mount = document.querySelector(
+                        isList ? CONFIG.playlistToolbarSelector : CONFIG.toolbarSelector);
+                }
+                nodeCache.toggleMount = mount;
+                nodeCache.toggleMountType = pageType;
+                rememberLookup('toggleMount', !!mount);
             }
-            nodeCache.toggleMount = mount;
-            nodeCache.toggleMountType = pageType;
-            rememberLookup('toggleMount', !!mount);
+            if (!mount) return;
+            mountInBar = nodeCache.toggleMountInBar;
         }
-        if (!mount) return;
+
+        if (toggleBtn && toggleBtn.isConnected
+            && toggleBtn.dataset.pageType === mountKey
+            && toggleBtn.parentNode === mount) {
+            syncToggleButtonState(toggleBtn);
+            return;
+        }
+        if (toggleBtn) toggleBtn.remove();
 
         toggleBtn = document.createElement('button');
         toggleBtn.type = 'button';
         toggleBtn.className = 'comment-toggle-btn'
-            + (nodeCache.toggleMountInBar ? ' bctr-toggle-in-bar' : '');
-        toggleBtn.dataset.pageType = pageType;
+            + (mountInBar ? ' bctr-toggle-in-bar' : '');
+        toggleBtn.dataset.pageType = mountKey;
         toggleBtn.textContent = '⇄';
         syncToggleButtonState(toggleBtn);
         toggleBtn.addEventListener('click', () => {
@@ -2467,6 +2528,9 @@
         GM_registerMenuCommand("⚙️ 切换：客户端双栏 / B站原布局", function() {
             setLayoutEnabled(!layoutEnabled, true);
         });
+        GM_registerMenuCommand("⚙️ 顶栏：显示 / 隐藏（点击切换）", function() {
+            setShowHeader(!showHeader, true);
+        });
         GM_registerMenuCommand("⚙️ 右栏宽度：重置为默认", function() {
             setRightPercent(CONFIG.styleSettings.defaultRightPercent, true);
         });
@@ -2477,17 +2541,6 @@
             alert(rememberTab
                 ? '已改为：记住上次打开的页签（当前：' + (activeTab === 'intro' ? '简介' : '评论') + '）'
                 : '已改回：每次打开视频都默认停在「评论」页签（本脚本的初衷）');
-        });
-        GM_registerMenuCommand("⚙️ 面板滚动条：仅滑块 / 透明细条 / 隐藏 / 系统默认（点击切换）", function() {
-            const cur = getScrollbarMode();
-            const next = setScrollbarMode(
-                SCROLLBAR_MODES[(SCROLLBAR_MODES.indexOf(cur) + 1) % SCROLLBAR_MODES.length]);
-            buildLayoutStyle();
-            resetSbGeom();          // 样式换了，缓存的几何值作废
-            markGeometryDirty();
-            updateOverlayScrollbar();
-            showSbThumb();
-            alert('面板滚动条已切换为：' + SCROLLBAR_LABELS[next] + '（已立即生效）');
         });
         GM_registerMenuCommand("⚙️ 滚轮调音量（鼠标停在画面上）：开 / 关", function() {
             wheelVolumeEnabled = !wheelVolumeEnabled;
@@ -2506,12 +2559,6 @@
             GM_setValue('wheelVolumeStep', wheelVolumeStep);
             wheelAccum = 0;
             alert('滚轮每格调整音量：' + wheelVolumeStep + '%');
-        });
-        GM_registerMenuCommand("⚙️ 滚轮调音量时的画面中央提示：开 / 关", function() {
-            wheelVolumeOsd = !wheelVolumeOsd;
-            GM_setValue('wheelVolumeOsd', wheelVolumeOsd);
-            if (!wheelVolumeOsd) hideVolumeOsd();
-            alert(wheelVolumeOsd ? '已开启音量提示条' : '已关闭音量提示条（音量照常可调）');
         });
     }
 
@@ -2650,7 +2697,12 @@
             }
         }
         if (shellChanged || newCommentReady || Date.now() >= routeShellDeadline) {
+            if (routeShellInPlace && shellChanged) {
+                // 原地过渡中途B站还是换了壳：补做当初跳过的面板重建
+                resetPanelForRoute({ left: routeOldLeft, right: routeOldRight });
+            }
             routeShellPending = false;
+            routeShellInPlace = false;
             routeOldVdcon = routeOldLeft = routeOldRight = null;
             markGeometryDirty();
         }
@@ -2663,13 +2715,39 @@
         const oldCommentBody = getTabComment();
         const oldCommentApp = oldCommentBody && oldCommentBody.querySelector(CONFIG.commentAppSelector);
         // DOM 可能先于 pushState 更新；用上一次观察到的壳作比较，避免把新壳误判成旧壳再空等。
-        const observedShell = observedVdcon || observedLeft || observedRight;
-        const restoreLeft = observedShell ? observedLeft : oldLeft;
-        const restoreRight = observedShell ? observedRight : oldRight;
+        const observedShell = observed.vdcon || observed.left || observed.right;
+        const restoreLeft = observedShell ? observed.left : oldLeft;
+        const restoreRight = observedShell ? observed.right : oldRight;
         const keepLayout = layoutEnabled && layoutVisualsCanApply();
         lastRoutePath = window.location.pathname;
         lastRouteSearch = window.location.search;
         routeReusedCommentApp = null;
+        /* B站点播放列表/合集换视频时通常不重建页面壳，只是原地替换内容。
+           壳没变就别拆面板重建（那会造成右侧闪空白、像整页重载），
+           保持现状、只补搬新出现的信息块，和B站原生行为一致。 */
+        const sameShell = keepLayout && oldVdcon
+            && oldVdcon === lastRouteShell.vdcon
+            && oldLeft === lastRouteShell.left
+            && oldRight === lastRouteShell.right;
+        if (sameShell) {
+            routeShellInPlace = true;
+            routeOldVdcon = oldVdcon;
+            routeOldLeft = oldLeft;
+            routeOldRight = oldRight;
+            routeOldCommentApp = oldCommentApp;
+            routeShellPending = true;
+            routeShellDeadline = Date.now() + 1500;
+            resetCommentScrollOnReady = true;
+            wheelAccum = 0;
+            hideVolumeOsd();
+            syncLayoutObservers();
+            syncHeaderOffset();
+            applyWidths();
+            markGeometryDirty();
+            syncPanelContents();
+            return;
+        }
+        routeShellInPlace = false;
         if (layoutEnabled) {
             if (keepLayout) resetPanelForRoute({ left: restoreLeft, right: restoreRight });
             else teardownPanel({ left: restoreLeft, right: restoreRight });
@@ -2682,7 +2760,7 @@
         guardCache.forEach((rec, key) => { if (!rec.node || !rec.node.isConnected) guardCache.delete(key); });
         titleLinkEl = null;
         resetCommentScrollOnReady = true;
-        routeOldVdcon = observedShell ? (observedVdcon || oldVdcon) : oldVdcon;
+        routeOldVdcon = observedShell ? (observed.vdcon || oldVdcon) : oldVdcon;
         routeOldLeft = restoreLeft;
         routeOldRight = restoreRight;
         routeOldCommentApp = oldCommentApp;
@@ -2691,6 +2769,7 @@
         wheelAccum = 0;
         hideVolumeOsd();
         syncLayoutObservers();
+        syncHeaderOffset();
         applyWidths();
         markGeometryDirty();
     }
@@ -2703,19 +2782,32 @@
             handleRouteChange();
             return;
         }
+        // 顶栏晚挂载、被B站重建，或 Bilibili-Evolved 后插入自定义顶栏：
+        // 节点集合变化时重新挂观察并测一次占位，避免新顶栏盖住播放器/面板。
+        if (layoutEnabled && showHeader) {
+            const previousHeaders = headerEls;
+            if (getHeaderElements() !== previousHeaders) {
+                syncLayoutObservers();
+                syncHeaderOffset();
+            }
+        }
         if (layoutEnabled && routeShellPending && syncRouteComment()) return;
         // 评论组件挂载会改变 #commentapp 的子树，立即重试搬迁，不必等下一秒体检。
-        if (layoutEnabled && (!getPanel() || movesPending) && ensurePanel()) syncPanelContents();
+        // 原地过渡（routeShellInPlace）期间B站随时在换内容，也保持即时补搬。
+        if (layoutEnabled && (!getPanel() || movesPending || routeShellInPlace) && ensurePanel()) syncPanelContents();
     });
 
-    const URGENT_ROUTE_SELECTOR = `#mirror-vdcon, #${CONFIG.panelId}, #${CONFIG.tabIntroId}, #${CONFIG.tabCommentId}, .left-container, .right-container, #playerWrap, #commentapp, bili-comments`;
+    const URGENT_ROUTE_SELECTOR = `#mirror-vdcon, #${CONFIG.panelId}, #${CONFIG.tabIntroId}, #${CONFIG.tabCommentId}, .left-container, .right-container, #playerWrap, #commentapp, bili-comments, ${HEADER_SELECTOR}`;
     function isUrgentRouteNode(node) {
         if (node.nodeType !== 1) return false;
         if (node.id === 'mirror-vdcon' || node.id === CONFIG.panelId
             || node.id === CONFIG.tabIntroId || node.id === CONFIG.tabCommentId
             || node.id === 'playerWrap' || node.id === 'commentapp'
+            || node.id === 'biliMainHeader' || node.id === 'internationalHeader'
             || node.localName === 'bili-comments'
-            || node.classList.contains('left-container') || node.classList.contains('right-container')) return true;
+            || node.classList.contains('left-container') || node.classList.contains('right-container')
+            || node.classList.contains('bili-header')
+            || node.classList.contains('custom-navbar')) return true;
         return (node.id === 'app' || node === document.body || node === document.documentElement
             || node.classList.contains('bili-video-page')) && !!node.querySelector(URGENT_ROUTE_SELECTOR);
     }
@@ -2777,13 +2869,14 @@
         syncFullscreenClass();         // 全屏状态镜像（事件之外的兜底：一次属性读，值没变就返回）
         const playerFs = fsMirrorState === true;
 
-        if (layoutEnabled && !layoutVisualsCanApply()) {
+        const canApply = layoutEnabled && layoutCanApply();
+        if (layoutEnabled && !canApply && Date.now() >= layoutGraceUntil) {
             teardownPanel();
             if (layoutStyleEl) layoutStyleEl.textContent = '';
             applyWidths();
         }
 
-        if (layoutEnabled && layoutCanApply()) {
+        if (canApply) {
             pinDocumentScroll();       // 钉住滚动，杜绝自动画中画的触发条件（不滚动就直接返回）
 
             /* 播放器全屏期间：只留"钉住滚动"这一条，其它全部停手——
@@ -2811,7 +2904,7 @@
         if (geoDirty) {
             geoDirty = false;
             if (layoutEnabled && !isDragging) positionHandle();
-            if (getScrollbarMode() === 'overlay') updateOverlayScrollbar();
+            updateOverlayScrollbar();
         }
         tickCount++;
     }
@@ -2821,6 +2914,7 @@
     function init() {
         ensureStaticStyle();
         buildLayoutStyle();
+        syncHeaderOffset();
         applyWidths();
         registerSettingsMenu();
         lastRoutePath = window.location.pathname;
@@ -2833,9 +2927,8 @@
 
         // 拖动窗口时 resize 事件密度远高于刷新率，合并到每帧一次
         const onResize = coalesceRaf(() => {
-            geoDirty = true;
-            if (!isDragging) positionHandle();
-            updateOverlayScrollbar();
+            syncHeaderOffset();
+            refreshGeometry();
         });
         window.addEventListener('resize', onResize);
 
@@ -2908,6 +3001,10 @@
         setTimeout(earlyPin, 300);
         setTimeout(earlyPin, 1200);
         setTimeout(earlyPin, 3000);
+
+        // 主动 kickstart 一次壳/面板构建，不必等首个 urgent mutation 或下一秒体检：
+        // 面板挂 body、ensurePanel 自带 layoutCanApply 守卫，壳没就绪就空跑，搬评论仍受 movesGate 保护。
+        checkRouteAndShell();
 
         log('脚本初始化完成；布局:', layoutEnabled ? '客户端双栏' : 'B站原布局',
             '；右栏宽度', Math.round(rightPercent) + '%');

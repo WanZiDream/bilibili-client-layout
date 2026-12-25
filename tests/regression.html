@@ -5,6 +5,8 @@
 <title>BCTR regression</title>
 <style>
   body { margin: 0; font-family: sans-serif; }
+  #biliMainHeader { height: 64px; background: #ddd; }
+  #biliMainHeader .bili-header { height: 100%; }
   #mirror-vdcon { display: flex; width: 100vw; height: 100vh; }
   .left-container { flex: 1; min-width: 0; }
   .right-container { width: 25%; flex: 0 0 25%; min-width: 0; }
@@ -18,6 +20,7 @@
 </style>
 </head>
 <body>
+<div id="biliMainHeader"><div class="bili-header"></div></div>
 <div id="mirror-vdcon"></div>
 <pre id="results">running</pre>
 <script>
@@ -25,6 +28,8 @@
   const testCase = params.get('case') || 'history-first';
   const introMode = testCase === 'intro-lazy';
   const lazyScroll = testCase === 'lazy-scroll';
+  const headerInitiallyOpen = testCase === 'topbar-open' || params.get('showHeader') === '1';
+  const legacySettings = testCase === 'settings-fixed';
   const legacyMove = params.get('legacyMove') === '1';
   if (legacyMove) delete Element.prototype.moveBefore;
   const results = [];
@@ -47,13 +52,18 @@
     return 0;
   };
   window.cancelAnimationFrame = () => {};
+  const gmStore = {};
+  const gmMenuCommands = [];
   window.GM_getValue = (key, fallback) => {
     if (key === 'rememberTab' && introMode) return true;
     if (key === 'activeTab' && introMode) return 'intro';
-    return fallback;
+    if (key === 'showHeader' && headerInitiallyOpen) return true;
+    if (legacySettings && key === 'scrollbarMode') return 'hidden';
+    if (legacySettings && key === 'wheelVolumeOsd') return false;
+    return key in gmStore ? gmStore[key] : fallback;
   };
-  window.GM_setValue = () => {};
-  window.GM_registerMenuCommand = () => {};
+  window.GM_setValue = (key, value) => { gmStore[key] = value; };
+  window.GM_registerMenuCommand = (name, fn) => { gmMenuCommands.push({ name, fn }); };
   document.addEventListener('scroll', (event) => {
     if (event.target.id === 'commentapp') scrollEvents++;
   }, true);
@@ -377,19 +387,171 @@
       retries: comments.__bctrEmptyHotRetries
     });
     const loadEventCalls = comments.dataset.loadEventCalls;
-    const toggle = document.querySelector('.comment-toggle-btn');
+    let toggle = document.querySelector('.comment-toggle-btn');
+    assert(!!toggle && toggle.parentElement.id === 'bctr-tabbar', 'lazy-scroll: layout toggle starts in panel tab bar');
     toggle.click();
-    await waitFor(() => leftApp() === allApps()[0]);
+    await waitFor(() => leftApp() === allApps()[0] && !!document.querySelector('#arc_toolbar_report .comment-toggle-btn'));
+    toggle = document.querySelector('.comment-toggle-btn');
     toggle.click();
-    await waitFor(() => panelApps()[0] === allApps()[0]);
+    await waitFor(() => panelApps()[0] === allApps()[0] && !!document.querySelector('#bctr-tabbar .comment-toggle-btn'));
     assert(comments.dataset.loadEventCalls === loadEventCalls, 'lazy-scroll: moving comments does not duplicate native load listeners', {
       before: loadEventCalls,
       after: comments.dataset.loadEventCalls
     });
   }
 
+  async function runTopbar() {
+    const header = document.querySelector('#biliMainHeader');
+    const vdcon = document.querySelector('#mirror-vdcon');
+    const panel = document.querySelector('#bctr-panel');
+    const bar = panel.querySelector('#bctr-tabbar');
+    const layoutToggle = panel.querySelector('.comment-toggle-btn');
+    const menu = gmMenuCommands.find((item) => item.name.includes('顶栏'));
+    const left = document.querySelector('.left-container');
+    const right = document.querySelector('.right-container');
+    const player = document.querySelector('#playerWrap');
+    const vh = window.innerHeight;
+    left.style.top = '64px'; // 模拟B站 scroll-sticky 刷新后写入的内联 top
+    const headerVisible = () => getComputedStyle(header).display !== 'none';
+    const headerHeight = () => Math.round(header.getBoundingClientRect().height);
+    const offset = () => {
+      const raw = getComputedStyle(document.documentElement).getPropertyValue('--bctr-header-offset').trim();
+      return raw ? Math.round(parseFloat(raw)) : 0;
+    };
+    const rect = (el) => el.getBoundingClientRect();
+    const assertLayout = (label, expectedTop, expectedHeight) => {
+      const v = rect(vdcon);
+      const p = rect(panel);
+      const l = rect(left);
+      const pl = rect(player);
+      assert(Math.abs(v.top - expectedTop) <= 1, label + ': vdcon starts below top bar', { top: v.top, expectedTop });
+      assert(Math.abs(v.height - expectedHeight) <= 1, label + ': vdcon uses remaining viewport height', { height: v.height, expectedHeight });
+      assert(Math.abs(p.top - expectedTop) <= 1, label + ': panel starts below top bar', { top: p.top, expectedTop });
+      assert(Math.abs(p.height - expectedHeight) <= 1, label + ': panel uses remaining viewport height', { height: p.height, expectedHeight });
+      assert(Math.abs(l.top - expectedTop) <= 1, label + ': left column ignores native sticky top', { top: l.top, expectedTop });
+      assert(Math.abs(pl.top - expectedTop) <= 1, label + ': player ignores native sticky top', { top: pl.top, expectedTop });
+    };
+    assert(!panel.querySelector('.bctr-header-toggle'), 'topbar: header button is removed from panel');
+    assert(!!layoutToggle && layoutToggle.parentElement === bar && bar.lastElementChild === layoutToggle,
+        'topbar: layout toggle sits at the right of the panel tab bar');
+    const barRect = rect(bar);
+    const toggleRect = rect(layoutToggle);
+    assert(toggleRect.right <= barRect.right + 1 && barRect.right - toggleRect.right <= 20,
+        'topbar: layout toggle is flush to the panel top-right corner', {
+            toggleRight: toggleRect.right, barRight: barRect.right
+        });
+    assert(!!menu, 'topbar: settings menu exposes header toggle');
+    if (headerInitiallyOpen) {
+      assert(headerVisible(), 'topbar-open: header is visible from persisted setting');
+      await waitFor(() => offset() === headerHeight());
+      assert(offset() === headerHeight() && headerHeight() > 0, 'topbar-open: header offset measured dynamically', { offset: offset(), headerHeight: headerHeight() });
+      assertLayout('topbar-open', headerHeight(), vh - headerHeight());
+      menu.fn();
+      await waitFor(() => !headerVisible() && offset() === 0);
+      assert(!headerVisible(), 'topbar-open: menu hides header');
+      assertLayout('topbar-open hidden', 0, vh);
+      assert(gmStore.showHeader === false, 'topbar-open: hidden state is persisted');
+      return;
+    }
+    assert(!headerVisible(), 'topbar: header hidden by default');
+    assert(offset() === 0, 'topbar: header offset starts at zero', { offset: offset() });
+    assertLayout('topbar default', 0, vh);
+    menu.fn();
+    await waitFor(() => headerVisible() && offset() === headerHeight());
+    const initialHeaderH = headerHeight();
+    assert(initialHeaderH === 64, 'topbar: header shown at native height', { headerHeight: initialHeaderH });
+    assert(offset() === initialHeaderH, 'topbar: header offset follows visible height', { offset: offset(), headerHeight: initialHeaderH });
+    assertLayout('topbar shown', initialHeaderH, vh - initialHeaderH);
+    assert(Math.abs(rect(left).height - (vh - initialHeaderH)) <= 1, 'topbar: left column uses remaining height', { height: rect(left).height });
+    assert(Math.abs(rect(right).height - (vh - initialHeaderH)) <= 1, 'topbar: right column uses remaining height', { height: rect(right).height });
+    assert(Math.abs(rect(player).height - rect(left).height) <= 1, 'topbar: player fills the left column', { playerHeight: rect(player).height, leftHeight: rect(left).height });
+    assert(gmStore.showHeader === true, 'topbar: shown state is persisted');
+    header.style.height = '96px';
+    left.style.top = '96px'; // 模拟B站按新顶栏高度重写 scroll-sticky 内联 top
+    window.dispatchEvent(new Event('resize'));
+    await waitFor(() => offset() === 96);
+    assert(offset() === 96 && headerHeight() === 96, 'topbar: dynamic header resize updates offset', { offset: offset(), headerHeight: headerHeight() });
+    assertLayout('topbar resized', 96, vh - 96);
+    menu.fn();
+    await waitFor(() => !headerVisible() && offset() === 0);
+    assert(!headerVisible(), 'topbar: menu hides header');
+    assertLayout('topbar menu hidden', 0, vh);
+    assert(gmStore.showHeader === false, 'topbar: menu persists hidden state');
+
+    const evolved = document.createElement('div');
+    evolved.className = 'custom-navbar';
+    evolved.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:50px;z-index:10001;';
+    document.body.appendChild(evolved);
+    menu.fn();
+    await waitFor(() => getComputedStyle(evolved).display !== 'none' && offset() === 50);
+    assert(offset() === 50 && Math.round(rect(evolved).height) === 50,
+        'topbar-evolved: late custom navbar takes priority over native header height', {
+            offset: offset(), customHeight: rect(evolved).height, nativeHeight: headerHeight()
+        });
+    assertLayout('topbar-evolved', 50, vh - 50);
+    evolved.style.height = '58px';
+    window.dispatchEvent(new Event('resize'));
+    await waitFor(() => offset() === 58);
+    assert(offset() === 58, 'topbar-evolved: custom navbar resize updates offset', { offset: offset() });
+    assertLayout('topbar-evolved resized', 58, vh - 58);
+    menu.fn();
+    await waitFor(() => !headerVisible() && getComputedStyle(evolved).display === 'none' && offset() === 0);
+    assert(!headerVisible() && getComputedStyle(evolved).display === 'none',
+        'topbar-evolved: menu hides native and custom navbars together');
+    assertLayout('topbar-evolved hidden', 0, vh);
+    assert(gmStore.showHeader === false, 'topbar-evolved: menu persists hidden state');
+    menu.fn();
+    await waitFor(() => getComputedStyle(evolved).display !== 'none' && offset() === 58);
+    assert(offset() === 58 && headerHeight() === 96,
+        'topbar-evolved: re-show keeps custom navbar priority while native height remains', {
+            offset: offset(), nativeHeight: headerHeight()
+        });
+    assertLayout('topbar-evolved reshown', 58, vh - 58);
+    assert(gmStore.showHeader === true, 'topbar-evolved: re-show persists shown state');
+    menu.fn();
+    await waitFor(() => getComputedStyle(evolved).display === 'none' && offset() === 0);
+    assert(gmStore.showHeader === false, 'topbar-evolved: final hide persists hidden state');
+  }
+
+  async function runFixedSettings() {
+    assert(!gmMenuCommands.some((item) => item.name.includes('滚动条')),
+        'settings-fixed: scrollbar mode command is removed from menu');
+    assert(!gmMenuCommands.some((item) => item.name.includes('中央提示')),
+        'settings-fixed: volume OSD command is removed from menu');
+    const panel = document.querySelector('#bctr-panel');
+    const track = document.querySelector('#bctr-sb-track');
+    const thumb = document.querySelector('#bctr-sb-thumb');
+    assert(!!track && !!thumb, 'settings-fixed: overlay scrollbar is built into the panel');
+    panel.dispatchEvent(new MouseEvent('mouseenter'));
+    await waitFor(() => track.classList.contains('show'));
+    assert(track.classList.contains('show') && parseFloat(thumb.style.height) > 0,
+        'settings-fixed: overlay scrollbar stays enabled despite legacy hidden setting', {
+            show: track.classList.contains('show'),
+            thumbHeight: thumb.style.height
+        });
+    const video = document.querySelector('video');
+    video.volume = 0.5;
+    const wheel = new WheelEvent('wheel', { deltaY: -100, bubbles: true, cancelable: true });
+    document.querySelector('#playerWrap').dispatchEvent(wheel);
+    const osd = document.getElementById('bctr-volume-osd');
+    assert(video.volume > 0.5 && wheel.defaultPrevented,
+        'settings-fixed: player wheel still adjusts volume');
+    assert(!!osd && osd.classList.contains('show'),
+        'settings-fixed: volume OSD stays enabled despite legacy disabled setting', {
+            exists: !!osd,
+            className: osd && osd.className
+        });
+  }
+
   async function runBasic() {
     assert(document.querySelectorAll('#bctr-panel').length === 1, 'basic: panel exists');
+    const pod = document.querySelector('#bctr-tab-intro .video-pod');
+    const podStyle = getComputedStyle(pod);
+    assert(podStyle.boxSizing === 'border-box' && podStyle.padding === '0px 16px 8px',
+        'basic: playlist keeps native horizontal padding without overflowing', {
+            boxSizing: podStyle.boxSizing,
+            padding: podStyle.padding
+        });
     assert(allApps().length === 1 && panelApps().length === 1, 'basic: one comment container');
     const commentApp = allApps()[0];
     const comments = commentApp.querySelector('bili-comments');
@@ -407,16 +569,24 @@
       loaded: avatar.loaded,
       loadCalls: avatar.dataset.loadCalls
     });
-    const toggle = document.querySelector('.comment-toggle-btn');
+    let toggle = document.querySelector('.comment-toggle-btn');
+    assert(!!toggle && toggle.parentElement.id === 'bctr-tabbar',
+        'basic: layout toggle sits in panel tab bar');
     toggle.click();
-    await waitFor(() => leftApp() === commentApp);
+    await waitFor(() => leftApp() === commentApp && !!document.querySelector('#arc_toolbar_report .comment-toggle-btn'));
+    toggle = document.querySelector('.comment-toggle-btn');
+    assert(!!toggle && !!toggle.closest('#arc_toolbar_report'),
+        'basic: layout toggle returns to native toolbar in original layout');
     assert(comments.dataset.connects === expectedConnects[1] && comments.dataset.disconnects === expectedDisconnects[1], 'basic: restoring comments uses the expected lifecycle');
     assert(avatar.loaded && avatar.textContent === 'avatar', 'basic: avatar survives restoring comments', {
       loaded: avatar.loaded,
       loadCalls: avatar.dataset.loadCalls
     });
     toggle.click();
-    await waitFor(() => panelApps()[0] === commentApp);
+    await waitFor(() => panelApps()[0] === commentApp && !!document.querySelector('#bctr-tabbar .comment-toggle-btn'));
+    toggle = document.querySelector('.comment-toggle-btn');
+    assert(!!toggle && toggle.parentElement.id === 'bctr-tabbar',
+        'basic: layout toggle returns to panel top-right');
     assert(comments.dataset.connects === expectedConnects[2] && comments.dataset.disconnects === expectedDisconnects[2], 'basic: moving comments again uses the expected lifecycle');
     assert(avatar.loaded && avatar.textContent === 'avatar', 'basic: avatar survives moving comments again', {
       loaded: avatar.loaded,
@@ -488,10 +658,11 @@
       .querySelector('bili-comment-action-buttons-renderer');
     await waitFor(() => !!actions.shadowRoot.querySelector('#bctr-action-style'));
     const reply = actions.shadowRoot.querySelector('#reply');
-    assert(actions.style.whiteSpace === 'nowrap' && getComputedStyle(reply).flexShrink === '0', 'basic: reply stays on one line in a narrow comment panel', {
-      hostWhiteSpace: actions.style.whiteSpace,
+    const replyButton = reply.querySelector('button');
+    assert(getComputedStyle(reply).flexShrink === '0' && getComputedStyle(replyButton).whiteSpace === 'nowrap',
+      'basic: reply stays on one line in a narrow comment panel', {
       replyFlexShrink: getComputedStyle(reply).flexShrink,
-      buttonWhiteSpace: getComputedStyle(reply.querySelector('button')).whiteSpace
+      buttonWhiteSpace: getComputedStyle(replyButton).whiteSpace
     });
     const actionStyle = actions.shadowRoot.querySelector('#bctr-action-style');
     actionStyle.remove();
@@ -547,6 +718,8 @@
       else if (testCase === 'reuse') await runReuse();
       else if (testCase === 'intro-lazy') await runIntroLazy();
       else if (testCase === 'lazy-scroll') await runLazyScroll();
+      else if (testCase === 'topbar' || testCase === 'topbar-open') await runTopbar();
+      else if (testCase === 'settings-fixed') await runFixedSettings();
       else await runBasic();
     } catch (error) {
       results.push({ name: 'unexpected', pass: false, details: error.message });
