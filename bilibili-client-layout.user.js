@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站客户端双栏布局（评论区移到右侧，边看边刷评）
 // @namespace    https://github.com/WanZiDream/bilibili-client-layout
-// @version      1.5.0
+// @version      1.5.1
 // @description  把B站视频页改成客户端式单屏双栏，可拖拽调宽、边看边评；顶栏可显隐；鼠标停在画面上滚轮可调音量（全屏/网页全屏时播放器的一切都交还B站自带）。
 // @author       0WanZi
 // @license      MIT
@@ -568,7 +568,10 @@
         px = Math.max(0, Math.round(px));
         if (px === headerOffset) return;
         headerOffset = px;
-        document.documentElement.style.setProperty(HEADER_OFFSET_VAR, px + 'px');
+        const style = document.documentElement.style;
+        // 归零时直接删掉行内变量，别在原布局的 <html> 上留 --bctr-header-offset: 0px
+        if (px) style.setProperty(HEADER_OFFSET_VAR, px + 'px');
+        else style.removeProperty(HEADER_OFFSET_VAR);
     }
 
     function isHeaderVisible(el) {
@@ -2249,16 +2252,19 @@
     /* ================= 布局开关 ================= */
 
     function setShowHeader(on, persist) {
+        // 顶栏显隐只属于客户端双栏布局：原布局下点菜单/调用都当没发生，不改设置、不碰 DOM
+        if (!layoutEnabled) {
+            log('顶栏显示 / 隐藏只在客户端双栏布局下生效');
+            return;
+        }
         showHeader = !!on;
         buildLayoutStyle();
         syncHeaderOffset();
         syncLayoutObservers();
         markGeometryDirty();
         updateOverlayScrollbar();
-        if (layoutEnabled) {
-            updatePlayerLayout(true);
-            scheduleFollowUpResizes();
-        }
+        updatePlayerLayout(true);
+        scheduleFollowUpResizes();
         if (persist) GM_setValue('showHeader', showHeader);
         log('顶栏:', showHeader ? '显示' : '隐藏');
     }
@@ -2528,7 +2534,7 @@
         GM_registerMenuCommand("⚙️ 切换：客户端双栏 / B站原布局", function() {
             setLayoutEnabled(!layoutEnabled, true);
         });
-        GM_registerMenuCommand("⚙️ 顶栏：显示 / 隐藏（点击切换）", function() {
+        GM_registerMenuCommand("⚙️ 顶栏：显示 / 隐藏（点击切换，仅双栏布局生效）", function() {
             setShowHeader(!showHeader, true);
         });
         GM_registerMenuCommand("⚙️ 右栏宽度：重置为默认", function() {

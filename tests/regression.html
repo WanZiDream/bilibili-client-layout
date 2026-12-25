@@ -55,6 +55,7 @@
   const gmStore = {};
   const gmMenuCommands = [];
   window.GM_getValue = (key, fallback) => {
+    if (key === 'clientLayout' && testCase === 'native-header-fresh') return false;
     if (key === 'rememberTab' && introMode) return true;
     if (key === 'activeTab' && introMode) return 'intro';
     if (key === 'showHeader' && headerInitiallyOpen) return true;
@@ -513,6 +514,94 @@
     assert(gmStore.showHeader === false, 'topbar-evolved: final hide persists hidden state');
   }
 
+  async function runNativeHeader() {
+    const header = document.querySelector('#biliMainHeader');
+    const evolved = document.createElement('div');
+    evolved.className = 'custom-navbar';
+    evolved.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:50px;z-index:10001;';
+    document.body.appendChild(evolved);
+    const menu = gmMenuCommands.find((item) => item.name.includes('顶栏'));
+    const layoutMenu = gmMenuCommands.find((item) => item.name.includes('切换'));
+    const styleNode = () => document.getElementById('bctr-layout-style');
+    const layoutStyleEmpty = () => !styleNode() || styleNode().textContent.length === 0;
+    const inlineOffset = () => document.documentElement.style.getPropertyValue('--bctr-header-offset');
+    const headerVisible = () => getComputedStyle(header).display !== 'none';
+    const evolvedVisible = () => getComputedStyle(evolved).display !== 'none';
+    const toggle = () => document.querySelector('.comment-toggle-btn');
+    const inNative = () => !document.getElementById('bctr-panel') && !!document.querySelector('#arc_toolbar_report .comment-toggle-btn');
+    const inDouble = () => !!document.getElementById('bctr-panel') && !!document.querySelector('#bctr-tabbar .comment-toggle-btn');
+    assert(!!menu && !!layoutMenu, 'native-header: header and layout commands are registered');
+
+    menu.fn();
+    await waitFor(() => headerVisible() && evolvedVisible() && inlineOffset() === '50px');
+    assert(headerVisible() && evolvedVisible(), 'native-header: double column shows header and custom navbar', { inlineOffset: inlineOffset() });
+
+    toggle().click();
+    await waitFor(() => inNative() && headerVisible() && evolvedVisible() && inlineOffset() === '');
+    assert(layoutStyleEmpty(), 'native-header: layout style is cleared in native layout');
+    assert(headerVisible() && evolvedVisible(), 'native-header: native header and custom navbar are visible in native layout');
+    assert(inlineOffset() === '', 'native-header: header offset variable is removed in native layout', { inlineOffset: inlineOffset() });
+    assert(gmStore.showHeader === true, 'native-header: persisted header setting survives switching to native layout', { stored: gmStore.showHeader });
+
+    menu.fn();
+    await wait(120);
+    assert(headerVisible() && evolvedVisible() && layoutStyleEmpty(), 'native-header: header command does nothing in native layout');
+    assert(inlineOffset() === '' && gmStore.showHeader === true,
+        'native-header: header command in native layout leaves offset and persisted setting untouched',
+        { inlineOffset: inlineOffset(), stored: gmStore.showHeader });
+
+    layoutMenu.fn();
+    await waitFor(() => inDouble() && headerVisible() && evolvedVisible() && inlineOffset() === '50px');
+    assert(headerVisible() && evolvedVisible(), 'native-header: switching back to double column restores header state');
+    assert(gmStore.clientLayout === true, 'native-header: layout command persists double column');
+
+    menu.fn();
+    await waitFor(() => !headerVisible() && !evolvedVisible() && inlineOffset() === '');
+    assert(!headerVisible() && !evolvedVisible() && gmStore.showHeader === false, 'native-header: header command hides both navbars in double column');
+    menu.fn();
+    await waitFor(() => headerVisible() && evolvedVisible() && inlineOffset() === '50px');
+    assert(gmStore.showHeader === true, 'native-header: header command shows navbars again in double column');
+
+    toggle().click();
+    await waitFor(() => inNative() && headerVisible() && evolvedVisible() && layoutStyleEmpty() && inlineOffset() === '');
+    menu.fn();
+    await wait(120);
+    assert(headerVisible() && evolvedVisible() && layoutStyleEmpty() && inlineOffset() === '' && gmStore.showHeader === true,
+        'native-header: second switch to native layout stays immune to the header command');
+  }
+
+  async function runNativeFresh() {
+    const header = document.querySelector('#biliMainHeader');
+    const evolved = document.createElement('div');
+    evolved.className = 'custom-navbar';
+    evolved.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:50px;z-index:10001;';
+    document.body.appendChild(evolved);
+    await wait(250);
+    const menu = gmMenuCommands.find((item) => item.name.includes('顶栏'));
+    const layoutMenu = gmMenuCommands.find((item) => item.name.includes('切换'));
+    const styleNode = () => document.getElementById('bctr-layout-style');
+    const layoutStyleEmpty = () => !styleNode() || styleNode().textContent.length === 0;
+    const headerVisible = () => getComputedStyle(header).display !== 'none';
+    const evolvedVisible = () => getComputedStyle(evolved).display !== 'none';
+    assert(!!menu && !!layoutMenu, 'native-header-fresh: menu commands are registered');
+    assert(!document.getElementById('bctr-panel'), 'native-header-fresh: no panel on a page opened in native layout');
+    assert(layoutStyleEmpty() && headerVisible() && evolvedVisible(), 'native-header-fresh: native layout leaves header and custom navbar untouched');
+    assert(document.documentElement.style.getPropertyValue('--bctr-header-offset') === '',
+        'native-header-fresh: no header offset variable in native layout');
+    await waitFor(() => !!document.querySelector('#arc_toolbar_report .comment-toggle-btn'), 2500);
+    assert(!!document.querySelector('#arc_toolbar_report .comment-toggle-btn'), 'native-header-fresh: layout toggle stays in native toolbar');
+    menu.fn();
+    await wait(120);
+    assert(layoutStyleEmpty() && headerVisible() && evolvedVisible() && !('showHeader' in gmStore),
+        'native-header-fresh: header command does nothing in native layout', { stored: gmStore.showHeader });
+    layoutMenu.fn();
+    await waitFor(() => !!document.getElementById('bctr-panel') && !headerVisible() && !evolvedVisible());
+    assert(!headerVisible() && !evolvedVisible() && !layoutStyleEmpty() && !!document.querySelector('#bctr-tabbar .comment-toggle-btn'),
+        'native-header-fresh: double column applies default hidden header');
+    assert(document.documentElement.style.getPropertyValue('--bctr-header-offset') === '',
+        'native-header-fresh: hidden header keeps offset variable absent');
+  }
+
   async function runFixedSettings() {
     assert(!gmMenuCommands.some((item) => item.name.includes('滚动条')),
         'settings-fixed: scrollbar mode command is removed from menu');
@@ -711,16 +800,22 @@
 <script>
   (async () => {
     try {
-      await waitFor(() => !!document.querySelector('#bctr-panel'), 3000);
-      if (testCase === 'history-first') await runHistoryFirst();
-      else if (testCase === 'hint-reuse') await runHintReuse();
-      else if (testCase === 'dom-first') await runDomFirst();
-      else if (testCase === 'reuse') await runReuse();
-      else if (testCase === 'intro-lazy') await runIntroLazy();
-      else if (testCase === 'lazy-scroll') await runLazyScroll();
-      else if (testCase === 'topbar' || testCase === 'topbar-open') await runTopbar();
-      else if (testCase === 'settings-fixed') await runFixedSettings();
-      else await runBasic();
+      if (testCase === 'native-header-fresh') {
+        await wait(400);
+        await runNativeFresh();
+      } else {
+        await waitFor(() => !!document.querySelector('#bctr-panel'), 3000);
+        if (testCase === 'history-first') await runHistoryFirst();
+        else if (testCase === 'hint-reuse') await runHintReuse();
+        else if (testCase === 'dom-first') await runDomFirst();
+        else if (testCase === 'reuse') await runReuse();
+        else if (testCase === 'intro-lazy') await runIntroLazy();
+        else if (testCase === 'lazy-scroll') await runLazyScroll();
+        else if (testCase === 'topbar' || testCase === 'topbar-open') await runTopbar();
+        else if (testCase === 'native-header') await runNativeHeader();
+        else if (testCase === 'settings-fixed') await runFixedSettings();
+        else await runBasic();
+      }
     } catch (error) {
       results.push({ name: 'unexpected', pass: false, details: error.message });
     } finally {
