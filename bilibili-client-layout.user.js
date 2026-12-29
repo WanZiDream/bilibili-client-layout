@@ -274,6 +274,7 @@
 
     let layoutEnabled = GM_getValue('clientLayout', true) !== false; // 客户端双栏布局开关
     let showHeader = GM_getValue('showHeader', false) === true;      // 显示B站顶栏（默认隐藏，保持沉浸布局）
+    let danmakuInPlayer = GM_getValue('danmakuInPlayer', false) === true; // 弹幕发送条移入播放器控制条（默认关；开启才搬入，仅双栏布局生效）
     let rememberTab = GM_getValue('rememberTab', false) === true;   // 记住上次页签（默认关，保持"默认评论"）
     let activeTab = (rememberTab && GM_getValue('activeTab', '') === 'intro') ? 'intro' : 'comment';
     let rightPercent = Number(GM_getValue('rightWidthPercent', CONFIG.styleSettings.defaultRightPercent));
@@ -574,18 +575,34 @@
         else style.removeProperty(HEADER_OFFSET_VAR);
     }
 
-    function isHeaderVisible(el) {
-        if (!el.isConnected) return false;
+    // 单个可见元素占用的底边；外壳高度为 0（真实栏由内部 fixed 子元素渲染的自定义顶栏
+    // 变体）时退而量子元素/固定定位后代，避免占位被算成 0
+    function visibleBoxBottom(el) {
+        if (!el.isConnected) return 0;
         const computed = getComputedStyle(el);
-        return computed.display !== 'none' && computed.visibility !== 'hidden';
+        if (computed.display === 'none' || computed.visibility === 'hidden') return 0;
+        const rect = el.getBoundingClientRect();
+        return rect.height > 0 && rect.width > 0 ? rect.bottom : 0;
     }
 
     function visibleHeaderBottom(els) {
         let bottom = 0;
         for (const el of els) {
-            if (!isHeaderVisible(el)) continue;
-            const rect = el.getBoundingClientRect();
-            if (rect.height > 0 && rect.bottom > bottom) bottom = rect.bottom;
+            let b = visibleBoxBottom(el);
+            if (!b) {
+                for (const child of el.children) b = Math.max(b, visibleBoxBottom(child));
+                if (!b) {
+                    const kids = el.querySelectorAll('*');
+                    for (let i = 0; i < kids.length && i < 40; i++) {
+                        const k = kids[i];
+                        const cs = getComputedStyle(k);
+                        if (cs.position !== 'fixed' || cs.display === 'none' || cs.visibility === 'hidden') continue;
+                        const r = k.getBoundingClientRect();
+                        if (r.height > 0 && r.width > 0 && r.bottom > b) b = r.bottom;
+                    }
+                }
+            }
+            if (b > bottom) bottom = b;
         }
         return bottom;
     }
@@ -860,6 +877,105 @@
             body.custom-navbar-loading::after {
                 display: none !important;
             }`;
+        const dmBarCss = danmakuInPlayer ? `
+            /* 弹幕发送条：双栏布局把B站原生发送条搬进底部控制条中间（见 syncDanmakuBar），
+               仿B站网页全屏那套底栏外观，并上移 6px 与左右控制图标同一水平线；
+               还留在原发送区时隐藏，避免布局切换瞬间露出来 */
+            ${np('.bpx-player-sending-area .bpx-player-sending-bar')} {
+                display: none !important;
+            }
+            ${np('.bpx-player-control-bottom-center')} {
+                display: flex !important;
+                align-items: flex-start !important;
+                justify-content: center !important;
+                padding: 0 12px !important;
+            }
+            ${np('.bpx-player-control-bottom-center .bpx-player-sending-bar')} {
+                display: flex !important;
+                align-items: center !important;
+                flex: 0 1 729px !important;
+                width: 100% !important;
+                max-width: 729px !important;
+                height: 34px !important;
+                line-height: 34px !important;
+                margin: -6px auto 0 !important;
+                padding: 0 !important;
+                background: transparent !important;
+                box-sizing: border-box !important;
+                justify-content: flex-start !important;
+            }
+            ${np('.bpx-player-control-bottom-center .bpx-player-sending-bar .bpx-player-video-info')} {
+                display: none !important;
+            }
+            ${np('.bpx-player-control-bottom-center .bpx-player-dm-root')} {
+                display: flex !important;
+                flex: 1 1 auto !important;
+                align-items: center !important;
+                height: 100% !important;
+                min-width: 0 !important;
+                width: auto !important;
+            }
+            ${np('.bpx-player-control-bottom-center .bpx-player-dm-switch')},
+            ${np('.bpx-player-control-bottom-center .bpx-player-dm-setting')} {
+                display: flex !important;
+                align-items: center !important;
+                justify-content: center !important;
+                flex-shrink: 0 !important;
+                width: 24px !important;
+                height: 24px !important;
+                margin-right: 18px !important;
+                padding: 0 !important;
+                box-sizing: border-box !important;
+                fill: rgba(255, 255, 255, 0.9) !important;
+                color: rgba(255, 255, 255, 0.9) !important;
+            }
+            ${np('.bpx-player-control-bottom-center .bpx-player-video-inputbar')} {
+                display: flex !important;
+                flex: 1 1 0 !important;
+                height: 100% !important;
+                min-width: 0 !important;
+                width: auto !important;
+                margin: 0 auto !important;
+                padding: 0 !important;
+                border-radius: 8px !important;
+                background: rgba(255, 255, 255, 0.3) !important;
+                color: rgba(255, 255, 255, 0.6) !important;
+            }
+            ${np('.bpx-player-control-bottom-center .bpx-player-video-inputbar-wrap')} {
+                height: 100% !important;
+                min-width: 0 !important;
+                width: auto !important;
+                border: none !important;
+            }
+            ${np('.bpx-player-control-bottom-center .bpx-player-dm-input')} {
+                height: 34px !important;
+                line-height: 34px !important;
+                min-width: 100px !important;
+                color: #fff !important;
+            }
+            ${np('.bpx-player-control-bottom-center .bpx-player-dm-wrap')} {
+                height: 34px !important;
+                line-height: 34px !important;
+                min-width: 100px !important;
+                color: rgba(255, 255, 255, 0.6) !important;
+            }
+            ${np('.bpx-player-control-bottom-center .bpx-player-dm-input::placeholder')} {
+                color: rgba(255, 255, 255, 0.5) !important;
+            }
+            ${np('.bpx-player-control-bottom-center .bpx-player-dm-btn-send')} {
+                height: 34px !important;
+                line-height: 34px !important;
+                color: #fff !important;
+            }
+            ${np('.bpx-player-control-bottom-center .bpx-player-dm-hint')},
+            ${np('.bpx-player-control-bottom-center .bpx-player-dm-hint a')} {
+                color: rgba(255, 255, 255, 0.5) !important;
+                fill: rgba(255, 255, 255, 0.5) !important;
+            }` : `
+            /* 弹幕发送条开关关闭：发送条不搬进控制条，保持旧版隐藏 */
+            ${np('.bpx-player-sending-bar')} {
+                display: none !important;
+            }`;
 
         layoutStyleEl.textContent = `
             /* 单屏化：整页不滚动，像客户端一样一屏放下；
@@ -971,10 +1087,7 @@
                 ${ZERO}
             }
             /* 控制层由B站 absolute 贴底，无需脚本摆位。 */
-            /* 弹幕发送条原本在媒体区下方占一行（全屏模式本来就没有它），单屏布局里隐藏 */
-            ${np('.bpx-player-sending-bar')} {
-                display: none !important;
-            }
+            ${dmBarCss}
             /* 覆盖B站可能过期的内联视频尺寸，统一 contain 留边。 */
             #playerWrap .bpx-player-video-area video {
                 width: 100% !important;
@@ -1031,7 +1144,6 @@
                 align-items: stretch;
                 gap: 4px;
                 padding: 0 12px;
-                border-bottom: 1px solid var(--line_regular, rgba(128, 128, 128, 0.25));
                 box-sizing: border-box;
             }
             #${CONFIG.tabbarId} .bctr-tab {
@@ -1137,6 +1249,27 @@
                 box-sizing: border-box !important;
                 padding: 0 16px 8px !important;
             }
+            /* 选集展开/折叠：B站把 .clipping{overflow:hidden}、.collapsed{pointer-events:none}
+               和 height 过渡都写在 .right-container 作用域下，节点搬进面板后失效（弹幕列表
+               会溢出盖住下方）；补回后 height 过渡仍能触发 B站的 transitionend 收尾。
+               展开时原生 updateExpandedBodyHeight 按右栏同列坐标计算，搬进面板后只能算出
+               250px 不展开，改由下面的兄弟选择器给列表撑开（与原生展开高度一致）。 */
+            #${CONFIG.tabIntroId} .video-pod-above-modules {
+                transition: height 0.3s !important;
+            }
+            #${CONFIG.tabIntroId} .video-pod-above-modules.clipping {
+                overflow: hidden !important;
+            }
+            #${CONFIG.tabIntroId} .video-pod-above-modules.collapsed {
+                pointer-events: none !important;
+            }
+            #${CONFIG.tabIntroId} {
+                --bctr-expanded-pod-h: max(250px, calc(100vh - ${headerTop} - 250px));
+            }
+            #${CONFIG.tabIntroId} .video-pod-above-modules.collapsed ~ .video-pod .video-pod__body {
+                min-height: var(--bctr-expanded-pod-h) !important;
+                max-height: var(--bctr-expanded-pod-h) !important;
+            }
             /* /list/ 页的播放列表（稍后再看/收藏夹）：外层去掉B站按右栏算的左右内边距，
                内层 .action-list 保留它自己的滚动条——它靠滚到首/尾的锚点加载上一页/下一页，
                改成 overflow:visible 就再也翻不了页，所以只给它一个高度上限。 */
@@ -1223,6 +1356,32 @@
         insertNode(node, target);
     }
 
+    // 简介区直接子块必须按 introSelectors 的固定顺序排列。B站重渲染/晚挂载/SPA换视频时
+    // 新块可能晚到或被换新，若跟着追加到面板末尾，视频选集/弹幕列表就会被排到推荐列表
+    // （两千多像素）下面，看起来像"播放列表太靠下"。按游标顺序把块对齐到游标前，一趟完成。
+    function orderIntroChildren(intro) {
+        let cursor = intro.firstElementChild;
+        if (!cursor) return;
+        for (const sel of introSelectors) {
+            let node = cursor;
+            while (node && !node.matches(sel)) node = node.nextElementSibling;
+            if (!node) continue;
+            if (node !== cursor) insertNode(node, intro, cursor);
+            cursor = node.nextElementSibling;
+        }
+    }
+
+    // 子块的选择器序号是否单调不减（O(块数+选择器数)）。已有序时健康 tick 可跳过排序；
+    // 乱序/有未知块时返回 false 触发排序（含"已在面板但被挤到后面"的修复场景）。
+    function introIsOrdered(intro) {
+        let i = 0;
+        for (const child of intro.children) {
+            while (i < introSelectors.length && !child.matches(introSelectors[i])) i++;
+            if (i >= introSelectors.length) return false;
+        }
+        return true;
+    }
+
     function restoreAllMoved(scope) {
         movedOrigin.forEach((rec, node) => {
             if (!document.body.contains(node)) return;
@@ -1235,6 +1394,48 @@
         });
         movedOrigin.clear();
         trackedMoves.length = 0;
+        restoreDanmakuBar();
+    }
+
+    /* ---- 弹幕发送条搬进底部控制条 ----
+       B站网页全屏时自己会把发送条从 .bpx-player-sending-area 搬进控制条中间；
+       双栏布局照搬这个做法，让发送条留在播放器里（而不是像原布局那样藏在画面下方）。
+       原位置记在 WeakMap 里，切回原布局时精确归位；全屏/网页全屏期间由B站接管，不插手。 */
+    let dmBarMoved = null;
+    let dmBarCenter = null;
+    const dmBarOrigin = new WeakMap();
+
+    function syncDanmakuBar() {
+        if (isPlayerFullscreen()) return;          // 全屏/网页全屏：B站自己搬、自己管样式
+        if (!layoutEnabled || !danmakuInPlayer || !layoutCanApply()) { restoreDanmakuBar(); return; }
+        // 热路径：发送条还在控制条里（连接状态没变）就直接返回，零查询
+        if (dmBarMoved && dmBarMoved.isConnected && dmBarCenter && dmBarCenter.isConnected
+            && dmBarMoved.parentNode === dmBarCenter) return;
+        const pc = getPlayerContainer();
+        const center = pc && pc.querySelector('.bpx-player-control-bottom-center');
+        const bar = pc && pc.querySelector('.bpx-player-sending-bar');
+        if (!center || !bar) return;
+        dmBarMoved = bar;
+        dmBarCenter = center;
+        if (bar.parentNode === center) return;
+        if (!dmBarOrigin.has(bar) && bar.parentNode) {
+            dmBarOrigin.set(bar, { parent: bar.parentNode, next: bar.nextSibling });
+        }
+        insertNode(bar, center);
+    }
+
+    function restoreDanmakuBar() {
+        const bar = dmBarMoved;
+        dmBarMoved = null;
+        dmBarCenter = null;
+        if (!bar || !bar.isConnected) return;
+        const rec = dmBarOrigin.get(bar);
+        const pc = getPlayerContainer();
+        const area = (rec && rec.parent && rec.parent.isConnected) ? rec.parent
+            : (pc && (pc.querySelector('.bpx-player-sending-area') || pc.querySelector('.bpx-player-primary-area')));
+        if (!area || bar.parentNode === area) return;
+        const next = rec && rec.next && rec.next.parentNode === area ? rec.next : null;
+        insertNode(bar, area, next);
     }
 
     /* ================= 面板构建 ================= */
@@ -1321,21 +1522,34 @@
         const scope = getVdcon();
         if (gate.intro) {
             removeWaitHint(intro);
+            let introChanged = false;
             for (const sel of introSelectors) {
                 // 壳里找新节点；找不到再看面板里是否已有（原地换视频时节点没动过）
                 const node = (scope && scope.querySelector(sel)) || intro.querySelector(sel);
                 if (!node) continue;                     // 这个视频没有该信息块
-                if (node.parentNode === intro) {         // 已在面板：重新登记，避免体检误判不健康而每秒全扫
-                    trackedMoves.push({ node, target: intro });
-                    continue;
-                }
                 // 已经在面板里的节点（含被搬进来的外壳的后代）不再单独搬一次：
                 // /video/ 页 #danmukuBox 就在 .video-pod-above-modules 内部，
                 // 再搬一次会把它从外壳里撕出来，外壳自己的折叠/吸附逻辑就废了。
-                if (intro.contains(node)) continue;
+                if (intro.contains(node)) {
+                    if (node.parentNode === intro) {     // 直接子块：重新登记
+                        trackedMoves.push({ node, target: intro });
+                    }
+                    continue;
+                }
+                // B站重渲染换成新节点时，面板里可能还残留同选择器的旧副本：先清掉再搬新的
+                for (const child of Array.from(intro.children)) {
+                    if (child !== node && child.matches(sel)) {
+                        movedOrigin.delete(child);
+                        child.remove();
+                        introChanged = true;
+                    }
+                }
                 moveNodeInto(node, intro);
+                introChanged = true;
                 trackedMoves.push({ node, target: intro });
             }
+            // 有搬移/清理，或现存子块已乱序时才排序；健康 tick 已有序则跳过
+            if (introChanged || !introIsOrdered(intro)) orderIntroChildren(intro);
             lastRouteShell.vdcon = scope;
             lastRouteShell.left = getLeftContainer();
             lastRouteShell.right = getRightContainer();
@@ -1358,6 +1572,7 @@
         updateOverlayScrollbar();
         syncCommentShadowStyle();
         createToggleButton();
+        syncDanmakuBar();
     }
 
     /* 等B站 hydration：评论组件是左栏最后一项，提前搬走前面的 SSR 节点会使后续对位错乱，
@@ -2170,11 +2385,16 @@
         document.documentElement.classList.toggle(FS_CLASS, on);
     }
 
+    function onPlayerScreenChange() {
+        syncFullscreenClass();
+        syncDanmakuBar();
+    }
+
     function installFullscreenMirror() {
         if (!fsMirrorObserver && window.MutationObserver && document.body) {
-            fsMirrorObserver = new MutationObserver(syncFullscreenClass);
-            document.addEventListener('fullscreenchange', syncFullscreenClass);
-            document.addEventListener('webkitfullscreenchange', syncFullscreenClass);
+            fsMirrorObserver = new MutationObserver(onPlayerScreenChange);
+            document.addEventListener('fullscreenchange', onPlayerScreenChange);
+            document.addEventListener('webkitfullscreenchange', onPlayerScreenChange);
             // 观察整棵 body 子树的 data-screen：B站把播放器容器整个换掉也不用重新挂观察器
             try {
                 fsMirrorObserver.observe(document.body,
@@ -2267,6 +2487,20 @@
         scheduleFollowUpResizes();
         if (persist) GM_setValue('showHeader', showHeader);
         log('顶栏:', showHeader ? '显示' : '隐藏');
+    }
+
+    function setDanmakuInPlayer(on, persist) {
+        // 同顶栏：只在客户端双栏布局下生效，原布局下当没发生
+        if (!layoutEnabled) {
+            log('弹幕发送条开关只在客户端双栏布局下生效');
+            return;
+        }
+        danmakuInPlayer = !!on;
+        buildLayoutStyle();
+        if (danmakuInPlayer) syncDanmakuBar();
+        else if (!isPlayerFullscreen()) restoreDanmakuBar();
+        if (persist) GM_setValue('danmakuInPlayer', danmakuInPlayer);
+        log('弹幕发送条:', danmakuInPlayer ? '移入播放器控制条' : '隐藏');
     }
 
     function setLayoutEnabled(on, persist) {
@@ -2537,6 +2771,9 @@
         GM_registerMenuCommand("⚙️ 顶栏：显示 / 隐藏（点击切换，仅双栏布局生效）", function() {
             setShowHeader(!showHeader, true);
         });
+        GM_registerMenuCommand("⚙️ 弹幕发送条：移入播放器 / 隐藏（仅双栏生效）", function() {
+            setDanmakuInPlayer(!danmakuInPlayer, true);
+        });
         GM_registerMenuCommand("⚙️ 右栏宽度：重置为默认", function() {
             setRightPercent(CONFIG.styleSettings.defaultRightPercent, true);
         });
@@ -2605,7 +2842,9 @@
                 if (node && !document.body.contains(node) && document.body.contains(parent)) {
                     const next = cached.next && cached.next.parentNode === parent ? cached.next : null;
                     insertNode(node, parent, next);
-                    guardCache.set(g.sel, { node, parent, next });
+                    // 简介区里的块按固定顺序归位，别因为原后继不在了就落到推荐列表后面
+                    if (parent === getTabIntro()) orderIntroChildren(parent);
+                    guardCache.set(g.sel, { node, parent, next: node.nextSibling });
                     log('节点被B站重渲染吞掉，已自愈恢复:', g.sel);
                 } else {
                     guardCache.set(g.sel, { node, parent, fails: fails + 1,
@@ -2899,6 +3138,7 @@
                     if (ensurePanel()) { syncPanelContents(); applyWidths(); }
                 }
                 guardNodesOnce();      // 标题/UP主面板/弹幕列表自愈（常态零查询）
+                syncDanmakuBar();      // 发送条搬进底部控制条；被B站重渲染或换播放器后自愈
             }
         }
 

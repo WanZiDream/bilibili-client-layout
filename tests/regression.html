@@ -201,10 +201,35 @@
   customElements.define('bili-comment-action-buttons-renderer', FixtureActions);
   customElements.define('bili-comment-menu', class extends HTMLElement {});
 
+  function dmPlayerHtml(screen = 'normal') {
+    return `
+      <div class="bpx-player-container" data-screen="${screen}">
+        <div class="bpx-player-primary-area">
+          <div class="bpx-player-sending-area">
+            <div class="bpx-player-sending-bar">
+              <div class="bpx-player-video-info"></div>
+              <div class="bpx-player-dm-root">
+                <div class="bpx-player-dm-switch"></div>
+                <div class="bpx-player-dm-setting"></div>
+                <div class="bpx-player-video-inputbar"><input class="bpx-player-dm-input"><div class="bpx-player-dm-wrap"></div></div>
+                <div class="bpx-player-dm-hint"><a>hint</a></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="bpx-player-control-wrap">
+          <div class="bpx-player-control-bottom">
+            <div class="bpx-player-control-bottom-center"></div>
+          </div>
+        </div>
+        <video></video>
+      </div>`;
+  }
+
   function shellHtml(name, slowComment) {
     return `
       <div class="left-container">
-        <div id="playerWrap"><div class="bpx-player-container" data-screen="normal"><video></video></div></div>
+        <div id="playerWrap">${dmPlayerHtml()}</div>
         <div class="video-info-container"><h1>${name} title</h1></div>
         <div id="arc_toolbar_report"><div class="video-toolbar-right"></div></div>
         <div class="video-desc-container">${name} description</div>
@@ -216,6 +241,57 @@
         <div class="video-pod">playlist ${name}</div>
         <div class="recommend-list-v1">recommend ${name}</div>
       </div></div>`;
+  }
+
+  async function runIntroOrder() {
+    const intro = () => document.getElementById('bctr-tab-intro');
+    const preceded = (a, b) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+    const podAt = () => intro().querySelector('.video-pod');
+    const recAt = () => intro().querySelector('.recommend-list-v1');
+    assert(!!podAt() && !!recAt() && preceded(podAt(), recAt()),
+        'intro-order: playlist starts before recommend list');
+
+    // 1) 被挤到推荐列表后面 → 原地换视频重跑搬移后应挪回推荐列表之前
+    intro().appendChild(podAt());
+    assert(preceded(recAt(), podAt()), 'intro-order: setup puts playlist after recommend list');
+    pushRoute('BVORDER1');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    await waitFor(() => preceded(podAt(), recAt()), 2000);
+    assert(preceded(podAt(), recAt()),
+        'intro-order: misplaced playlist is re-anchored before recommend list');
+
+    // 2) B站把节点重建进隐藏壳（旧节点还在面板）→ 新节点归位并清掉旧副本
+    const stale = podAt();
+    const rebuilt = stale.cloneNode(true);
+    document.querySelector('#mirror-vdcon .right-container-inner').appendChild(rebuilt);
+    pushRoute('BVORDER2');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    await waitFor(() => intro().querySelectorAll('.video-pod').length === 1 && podAt() === rebuilt, 2000);
+    assert(podAt() === rebuilt && preceded(rebuilt, recAt()),
+        'intro-order: rebuilt node replaces stale copy and stays before recommend list');
+    assert(!stale.isConnected, 'intro-order: stale playlist copy is removed');
+
+    // 3) 选集折叠/展开的原生作用域样式已补回面板作用域
+    const css = document.getElementById('bctr-layout-style').textContent;
+    assert(css.includes('.video-pod-above-modules.clipping')
+        && css.includes('.video-pod-above-modules.collapsed ~ .video-pod .video-pod__body'),
+        'intro-order: clipped/expanded playlist styles are restored in panel scope');
+
+    // 4) 顶栏外壳高度为 0、真实栏由 fixed 子元素渲染时，占位按子元素底边算
+    const headerMenu = gmMenuCommands.find((item) => item.name.includes('顶栏'));
+    headerMenu.fn();
+    await waitFor(() => document.documentElement.style.getPropertyValue('--bctr-header-offset') === '64px', 1500);
+    const nav = document.createElement('div');
+    nav.className = 'custom-navbar';
+    nav.style.cssText = 'height: 0;';
+    const bar = document.createElement('div');
+    bar.style.cssText = 'position: fixed; top: 0; left: 0; width: 100%; height: 50px; z-index: 10001;';
+    nav.appendChild(bar);
+    document.body.appendChild(nav);
+    await waitFor(() => document.documentElement.style.getPropertyValue('--bctr-header-offset') === '50px', 2000);
+    assert(document.documentElement.style.getPropertyValue('--bctr-header-offset') === '50px',
+        'intro-order: zero-height header shell measures fixed child bottom');
+    nav.remove();
   }
 
   function resetShell(name, slowComment = false) {
@@ -602,6 +678,106 @@
         'native-header-fresh: hidden header keeps offset variable absent');
   }
 
+  async function runDanmakuBar() {
+    const player = () => document.querySelector('#playerWrap .bpx-player-container');
+    const center = () => player().querySelector('.bpx-player-control-bottom-center');
+    const area = () => player().querySelector('.bpx-player-sending-area');
+    const bar = () => player().querySelector('.bpx-player-sending-bar');
+    const styleText = () => (document.getElementById('bctr-layout-style') || {}).textContent || '';
+    const toggle = () => document.querySelector('#bctr-tabbar .comment-toggle-btn');
+    const layoutMenu = () => gmMenuCommands.find((item) => item.name.includes('切换'));
+    const dmMenu = () => gmMenuCommands.find((item) => item.name.includes('弹幕发送条'));
+
+    // 默认关闭：发送条留在原发送区并隐藏；手动开启后才搬入控制条
+    await waitFor(() => bar(), 2500);
+    assert(bar().parentNode === area() && getComputedStyle(bar()).display === 'none',
+        'danmaku-bar: default off keeps the sending bar hidden in its original area');
+    assert(!!dmMenu(), 'danmaku-bar: settings menu exposes the sending-bar switch');
+    dmMenu().fn();
+    await waitFor(() => bar().parentNode === center(), 2500);
+    assert(bar().parentNode === center(), 'danmaku-bar: sending bar is moved into player control center');
+    let barStyle = getComputedStyle(bar());
+    assert(barStyle.display === 'flex' && barStyle.height === '34px',
+        'danmaku-bar: sending bar uses the native fullscreen control-bar style', { display: barStyle.display, height: barStyle.height });
+    const inputStyle = getComputedStyle(center().querySelector('.bpx-player-video-inputbar'));
+    assert(inputStyle.borderRadius === '8px' && inputStyle.backgroundColor === 'rgba(255, 255, 255, 0.3)',
+        'danmaku-bar: input bar keeps native translucent pill look', { radius: inputStyle.borderRadius, bg: inputStyle.backgroundColor });
+    assert(getComputedStyle(center().querySelector('.bpx-player-video-info')).display === 'none',
+        'danmaku-bar: video info is hidden in control bar');
+    assert(getComputedStyle(center()).display === 'flex', 'danmaku-bar: control center lays the bar out in a flex row');
+    const switchStyle = getComputedStyle(center().querySelector('.bpx-player-dm-switch'));
+    const settingStyle = getComputedStyle(center().querySelector('.bpx-player-dm-setting'));
+    assert(switchStyle.width === '24px' && switchStyle.height === '24px' && switchStyle.padding === '0px'
+        && settingStyle.width === '24px' && settingStyle.height === '24px' && settingStyle.padding === '0px',
+        'danmaku-bar: danmaku icons are 24px squares like native fullscreen icons', {
+            switchBox: switchStyle.width + 'x' + switchStyle.height + ' pad ' + switchStyle.padding,
+            settingBox: settingStyle.width + 'x' + settingStyle.height + ' pad ' + settingStyle.padding
+        });
+    const centerAlign = getComputedStyle(center()).alignItems;
+    assert(/start/.test(centerAlign) && barStyle.marginTop === '-6px',
+        'danmaku-bar: sending bar is lifted 6px to align with neighbouring control icons', {
+            alignItems: centerAlign, marginTop: barStyle.marginTop
+        });
+    assert(getComputedStyle(center().querySelector('.bpx-player-dm-wrap')).color === 'rgba(255, 255, 255, 0.6)'
+        && getComputedStyle(center().querySelector('.bpx-player-dm-hint')).color === 'rgba(255, 255, 255, 0.5)',
+        'danmaku-bar: hint colors follow the native fullscreen palette');
+
+    toggle().click();
+    await waitFor(() => !document.getElementById('bctr-panel') && bar() && bar().parentNode === area());
+    assert(bar().parentNode === area(), 'danmaku-bar: native layout puts the sending bar back in sending area');
+    assert(styleText().length === 0, 'danmaku-bar: native layout drops injected layout styles');
+    assert(getComputedStyle(bar()).height !== '34px', 'danmaku-bar: native layout restores original bar height', { height: getComputedStyle(bar()).height });
+
+    layoutMenu().fn();
+    await waitFor(() => !!document.getElementById('bctr-panel') && bar() && bar().parentNode === center(), 2500);
+    assert(bar().parentNode === center(), 'danmaku-bar: double column moves the sending bar back into control center');
+
+    // 模拟进入网页全屏：布局样式让路，发送条留在控制条里由B站接管
+    const pc = player();
+    const movedBar = bar();
+    pc.setAttribute('data-screen', 'web');
+    await wait(60);
+    barStyle = getComputedStyle(bar());
+    assert(barStyle.height !== '34px', 'danmaku-bar: web fullscreen hands bar styling back to Bilibili', { height: barStyle.height });
+    // 模拟退出网页全屏：B站把发送条挪回发送区，脚本随即重新接管
+    area().appendChild(movedBar);
+    pc.setAttribute('data-screen', 'normal');
+    await waitFor(() => bar() && bar().parentNode === center(), 500);
+    assert(bar().parentNode === center() && getComputedStyle(bar()).height === '34px',
+        'danmaku-bar: exiting web fullscreen re-adopts the bar into control center');
+
+    // 模拟B站重渲染：整个播放器换成新节点，发送条回到发送区，体检自愈重新搬进控制条
+    document.querySelector('#playerWrap').innerHTML = dmPlayerHtml();
+    await waitFor(() => bar() && bar().parentNode === center(), 2500);
+    assert(bar().parentNode === center() && getComputedStyle(bar()).height === '34px',
+        'danmaku-bar: rebuilt player has its new sending bar moved into control center');
+
+    // 控制开关：关闭后发送条归位并隐藏，持久化 false；再开启恢复搬入控制条
+    dmMenu().fn();
+    await waitFor(() => bar().parentNode === area() && getComputedStyle(bar()).display === 'none');
+    assert(bar().parentNode === area() && getComputedStyle(bar()).display === 'none',
+        'danmaku-bar: turning the switch off restores and hides the sending bar');
+    assert(gmStore.danmakuInPlayer === false, 'danmaku-bar: off state is persisted');
+    dmMenu().fn();
+    await waitFor(() => bar().parentNode === center() && getComputedStyle(bar()).display === 'flex'
+        && getComputedStyle(bar()).height === '34px');
+    assert(bar().parentNode === center() && getComputedStyle(bar()).display === 'flex',
+        'danmaku-bar: turning the switch back on moves the bar into control center again');
+    assert(gmStore.danmakuInPlayer === true, 'danmaku-bar: on state is persisted');
+
+    // 原布局下重建播放器：发送条保持原位，不被搬走；菜单开关也不生效
+    toggle().click();
+    await waitFor(() => !document.getElementById('bctr-panel'));
+    document.querySelector('#playerWrap').innerHTML = dmPlayerHtml();
+    await wait(1200);
+    assert(bar().parentNode === area(), 'danmaku-bar: rebuilt player in native layout keeps bar in sending area');
+    dmMenu().fn();
+    await wait(120);
+    assert(gmStore.danmakuInPlayer === true && bar().parentNode === area(),
+        'danmaku-bar: switch command does nothing in native layout',
+        { stored: gmStore.danmakuInPlayer, inArea: bar().parentNode === area() });
+  }
+
   async function runFixedSettings() {
     assert(!gmMenuCommands.some((item) => item.name.includes('滚动条')),
         'settings-fixed: scrollbar mode command is removed from menu');
@@ -813,7 +989,9 @@
         else if (testCase === 'lazy-scroll') await runLazyScroll();
         else if (testCase === 'topbar' || testCase === 'topbar-open') await runTopbar();
         else if (testCase === 'native-header') await runNativeHeader();
+        else if (testCase === 'danmaku-bar') await runDanmakuBar();
         else if (testCase === 'settings-fixed') await runFixedSettings();
+        else if (testCase === 'intro-order') await runIntroOrder();
         else await runBasic();
       }
     } catch (error) {
