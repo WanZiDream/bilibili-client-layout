@@ -2776,19 +2776,19 @@
     }
 
     function registerSettingsMenu() {
-        GM_registerMenuCommand("⚙️ 切换：客户端双栏 / B站原布局", function() {
+        GM_registerMenuCommand("⚙️ 切换：双栏 / 原生", function() {
             setLayoutEnabled(!layoutEnabled, true);
         });
-        GM_registerMenuCommand("⚙️ 顶栏：显示 / 隐藏（点击切换，仅双栏布局生效）", function() {
+        GM_registerMenuCommand("⚙️ 顶栏：显示 / 隐藏", function() {
             setShowHeader(!showHeader, true);
         });
-        GM_registerMenuCommand("⚙️ 弹幕发送条：移入播放器 / 隐藏（仅双栏生效）", function() {
+        GM_registerMenuCommand("⚙️ 弹幕发送条：播放器 / 隐藏", function() {
             setDanmakuInPlayer(!danmakuInPlayer, true);
         });
-        GM_registerMenuCommand("⚙️ 右栏宽度：重置为默认", function() {
+        GM_registerMenuCommand("⚙️ 右栏宽度：重置", function() {
             setRightPercent(CONFIG.styleSettings.defaultRightPercent, true);
         });
-        GM_registerMenuCommand("⚙️ 页签：默认打开「评论」/ 记住上次（点击切换）", function() {
+        GM_registerMenuCommand("⚙️ 页签：记住上次 / 默认评论", function() {
             rememberTab = !rememberTab;
             GM_setValue('rememberTab', rememberTab);
             if (rememberTab) GM_setValue('activeTab', activeTab);
@@ -2796,7 +2796,7 @@
                 ? '已改为：记住上次打开的页签（当前：' + (activeTab === 'intro' ? '简介' : '评论') + '）'
                 : '已改回：每次打开视频都默认停在「评论」页签（本脚本的初衷）');
         });
-        GM_registerMenuCommand("⚙️ 滚轮调音量（鼠标停在画面上）：开 / 关", function() {
+        GM_registerMenuCommand("⚙️ 滚轮音量：开 / 关", function() {
             wheelVolumeEnabled = !wheelVolumeEnabled;
             GM_setValue('wheelVolume', wheelVolumeEnabled);
             wheelAccum = 0;
@@ -2806,7 +2806,7 @@
                     + wheelVolumeStep + '%）；播放器全屏 / 网页全屏时由B站自带的滚轮音量接管'
                 : '已关闭：播放器区域的滚轮不再改音量');
         });
-        GM_registerMenuCommand("⚙️ 滚轮调音量的步长：2% / 5% / 10% / 20%（点击切换）", function() {
+        GM_registerMenuCommand("⚙️ 滚轮音量步长：2/5/10/20%", function() {
             const steps = CONFIG.wheelVolume.steps;
             const i = steps.indexOf(wheelVolumeStep);
             wheelVolumeStep = steps[(i + 1) % steps.length];   // 当前值不在列表里时 i=-1 → 取第一个
