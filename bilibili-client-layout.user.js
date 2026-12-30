@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站客户端双栏布局（评论区移到右侧，边看边刷评）
 // @namespace    https://github.com/WanZiDream/bilibili-client-layout
-// @version      1.6.0
+// @version      1.6.2
 // @description  把B站视频页改成客户端式单屏双栏，可拖拽调宽、边看边评；顶栏可显隐；鼠标停在画面上滚轮可调音量（全屏/网页全屏时播放器的一切都交还B站自带）。
 // @author       0WanZi
 // @license      MIT
@@ -63,6 +63,21 @@
                             trackedDisconnect.bctrTrackAvatarState = true;
                             proto.disconnectedCallback = trackedDisconnect;
                         }
+                    }
+                }
+                if (name === 'bili-comment-action-buttons-renderer') {
+                    // 连接即注入操作行样式（首帧前），避免"先默认换行、~1s 后才修正"的两段式加载
+                    const proto = constructor.prototype;
+                    if (!proto.connectedCallback || !proto.connectedCallback.bctrActionStyle) {
+                        const cc = proto.connectedCallback;
+                        const wrapped = function () {
+                            const ret = typeof cc === 'function' ? cc.apply(this, arguments) : undefined;
+                            // 原生回调里才建 shadowRoot，故在其后注入，保证首帧即有样式
+                            try { if (layoutEnabled && this.shadowRoot) injectActionStyle(this.shadowRoot); } catch (e) {}
+                            return ret;
+                        };
+                        wrapped.bctrActionStyle = true;
+                        proto.connectedCallback = wrapped;
                     }
                 }
                 return originalDefine.call(this, name, constructor, options);
@@ -241,8 +256,6 @@
         tabIntroId: "bctr-tab-intro",
         tabCommentId: "bctr-tab-comment",
         dragHandleId: "bctr-drag-handle",
-        sbTrackId: "bctr-sb-track",
-        sbThumbId: "bctr-sb-thumb",
         styleSettings: {
             // 右栏面板宽度占 #mirror-vdcon 内容宽度的百分比
             defaultRightPercent: 25,
@@ -320,6 +333,7 @@
     let shellHardDeadline = 0;  // 终极截止：到点后只搬简介，不碰 #commentapp
     let movesPending = false; // 是否正处在"等补全、暂不搬节点"的状态
     let shellIntroDirty = false; // 壳内简介块有增删（晚挂载/重渲染）→ 下次体检立即全量同步
+    let introPopulated = false; // 简介是否已搬移过。常停评论时首屏不搬简介，首次切「简介」才搬（懒搬移）
     // 补全完成前【不能往B站的容器里插任何节点】（面板已改挂 body）；拖拽手柄须等补全（见 syncDragHandle）。
     // ⇄ 按钮双栏下挂在自建面板的页签栏（非B站容器），不往B站容器插节点，故无需此守卫。
     let shellInjectionOk = false;
@@ -561,7 +575,6 @@
         geoDirty = true;
         wheelOsdPos = null;
         if (!isDragging) positionHandle();
-        updateOverlayScrollbar();
     }
 
     function getHeaderElements() {
@@ -833,12 +846,8 @@
         if (!layoutVisualsCanApply()) { layoutStyleEl.textContent = ''; return; }
 
         // 普通与宽屏模式接管媒体区；全屏、网页全屏和小窗交给B站。
-        const np = (sel) => {
-            const s = sel ? ' ' + sel : '';
-            return `#playerWrap .bpx-player-container[data-screen="normal"]${s},
-            #playerWrap .bpx-player-container[data-screen="wide"]${s},
-            #playerWrap .bpx-player-container:not([data-screen])${s}`;
-        };
+        // :is() 单遍选择器，避免三态逗号展开把 CSS 文本撑大三倍。
+        const np = (sel) => `#playerWrap .bpx-player-container:is([data-screen="normal"],[data-screen="wide"],:not([data-screen]))${sel ? ' ' + sel : ''}`;
 
         // 播放器链路上每一层都要清掉的约束（B站个别层自带内边距/边框/宽高比/transform，
         // 会在画面四周露黑缝或让尺寸不跟随左栏），拼成一个模板给多条规则复用
@@ -855,13 +864,13 @@
             `#${CONFIG.panelId} .bctr-tabbody`,
             `#${CONFIG.tabCommentId} > #commentapp`
         ];
-        // 原生滚动条完全隐藏（不占位），统一由自绘浮动滑块指示位置。
-        // 标准属性（Chromium 121+/Firefox）与 ::-webkit-scrollbar 二选一：
-        // 新内核只要声明了 scrollbar-width / scrollbar-color 就会忽略 -webkit- 伪元素，
-        // 所以两套都写上——新内核走标准属性，老内核走 -webkit- 兜底。
-        const hideNative = scrollTargets.map((s) => `
-            ${s} { scrollbar-width: none !important; }
-            ${s}::-webkit-scrollbar { width: 0 !important; height: 0 !important; display: none !important; }
+        // 原生细滚动条（透明轨道），不再自绘浮动滑块：省掉整套几何/拖拽/淡入淡出逻辑。
+        // 标准属性（Chromium 121+/Firefox）与 ::-webkit-scrollbar 两套都写，老内核兜底。
+        const nativeThin = scrollTargets.map((s) => `
+            ${s} { scrollbar-width: thin !important; scrollbar-color: rgba(140,140,140,0.45) transparent !important; }
+            ${s}::-webkit-scrollbar { width: 8px !important; height: 8px !important; }
+            ${s}::-webkit-scrollbar-thumb { background: rgba(140,140,140,0.45) !important; border-radius: 4px !important; }
+            ${s}::-webkit-scrollbar-track { background: transparent !important; }
         `).join('');
         const innerTransparent = scrollTargets.map((s) => `
             /* 面板内部自己的小滚动区（如合集 .video-pod__body）也去掉轨道底色 */
@@ -870,7 +879,7 @@
                 scrollbar-color: rgba(140, 140, 140, 0.45) transparent !important;
             }
         `).join('');
-        const scrollbarCss = hideNative + innerTransparent;
+        const scrollbarCss = nativeThin + innerTransparent;
         const hiddenLeftInfo = CONFIG.introMovesFromLeft.map((sel) =>
             `${CONFIG.leftContainerSelector} > ${sel},\n            ${CONFIG.playlistLeftContainerSelector} > ${sel}`
         ).join(',\n            ');
@@ -1309,39 +1318,26 @@
                 padding: 8px 4px 24px;
                 box-sizing: border-box;
             }
-            /* 等B站补全期间两个页签都还是空的，给条提示免得以为脚本坏了 */
+            /* 简介等待期套用B站骨架屏占位（灰底+呼吸）；评论自带加载动画不重复放。超时降级文字 */
             .bctr-wait-hint {
                 padding: 16px 8px;
                 color: var(--text2, #9499a0);
                 font-size: 13px;
                 line-height: 20px;
             }
-            /* 自绘浮动滚动条：没有轨道、不占内容宽度，只有一根滑块，闲置自动淡出 */
-            #${CONFIG.sbTrackId} {
-                position: absolute;
-                right: 0;
-                width: 12px;
-                z-index: 40;
-                pointer-events: none;
-                opacity: 0;
-                transition: opacity 0.25s ease;
+            .bctr-wait-hint .bctr-sk {
+                background: var(--graph_weak, #f1f2f3);
+                border-radius: 6px;
+                animation: bctr-breath 1.2s ease-in-out infinite;
             }
-            #${CONFIG.sbTrackId}.show { opacity: 1; }
-            #${CONFIG.sbThumbId} {
-                position: absolute;
-                top: 0;
-                right: 3px;
-                width: 6px;
-                border-radius: 3px;
-                background: rgba(140, 140, 140, 0.5);
-                pointer-events: auto;
-                cursor: default;
-                transition: background 0.15s ease;
-                will-change: transform;
-            }
-            #${CONFIG.sbThumbId}:hover,
-            #${CONFIG.sbThumbId}.dragging {
-                background: rgba(251, 114, 153, 0.85);
+            .bctr-wait-hint .bctr-sk-title { height: 22px; width: 42%; }
+            .bctr-wait-hint .bctr-sk-line { height: 14px; margin-top: 8px; }
+            .bctr-wait-hint .w60 { width: 60%; }
+            .bctr-wait-hint .w90 { width: 90%; }
+            .bctr-wait-hint.error .bctr-sk-wrap { display: none; }
+            @keyframes bctr-breath { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+            @media (prefers-reduced-motion: reduce) {
+                .bctr-wait-hint .bctr-sk { animation: none; }
             }
             ${scrollbarCss}
         `;
@@ -1471,7 +1467,6 @@
                     </div>
                     <div id="${CONFIG.tabIntroId}" class="bctr-tabbody" role="tabpanel" hidden></div>
                     <div id="${CONFIG.tabCommentId}" class="bctr-tabbody" role="tabpanel" hidden></div>
-                    <div id="${CONFIG.sbTrackId}"><div id="${CONFIG.sbThumbId}"></div></div>
                 `;
                 // ⚠ 面板挂在 <body>（#app 之外）而不是 .right-container：
                 // B站 客户端补全时会遍历它自己的 DOM 树，往它的容器里插任何节点都会造成
@@ -1501,7 +1496,6 @@
                     tabs[i].focus();
                 });
             }
-            initOverlayScrollbar(panel);
             syncLayoutObservers();          // 容器可能换了，重新对齐观察目标
             applyWidths();                  // 面板宽度 = 右栏宽度
             return panel;
@@ -1522,7 +1516,6 @@
             movesPending = true;
             ensureWaitHint();
             switchTab(activeTab, true);
-            updateOverlayScrollbar();
             syncCommentShadowStyle();
             return;
         }
@@ -1531,7 +1524,10 @@
 
         trackedMoves.length = 0;
         const scope = getVdcon();
-        if (gate.intro) {
+        // 懒搬移：常停评论时首屏不搬简介（左右信息块本就被 CSS 隐藏），
+        // 首次切到「简介」或曾经打开过简介才搬+排序，省首屏与每次同步的简介开销。
+        if (gate.intro && (introPopulated || activeTab === 'intro')) {
+            introPopulated = true;
             removeWaitHint(intro);
             let introChanged = false;
             for (const sel of introSelectors) {
@@ -1561,9 +1557,6 @@
             }
             // 有搬移/清理，或现存子块已乱序时才排序；健康 tick 已有序则跳过
             if (introChanged || !introIsOrdered(intro)) orderIntroChildren(intro);
-            lastRouteShell.vdcon = scope;
-            lastRouteShell.left = getLeftContainer();
-            lastRouteShell.right = getRightContainer();
         }
         if (gate.comment) {
             const commentApp = gate.commentApp;
@@ -1578,9 +1571,12 @@
                 if (needsLazyNudge) triggerCommentLazyLoad();
             }
         }
+        // 壳登记与简介是否搬移无关，保证原地换视频的同壳判定始终可用
+        lastRouteShell.vdcon = scope;
+        lastRouteShell.left = getLeftContainer();
+        lastRouteShell.right = getRightContainer();
 
         switchTab(activeTab, true);
-        updateOverlayScrollbar();
         syncCommentShadowStyle();
         createToggleButton();
         syncDanmakuBar();
@@ -1641,21 +1637,49 @@
         if (commentApp !== routeReusedCommentApp) routeReusedCommentApp = null;
     }
 
-    // 等待期间还没搬内容的页签放一条提示，免得被当成脚本坏了
-    function ensureWaitHint() {
-        for (const body of [getTabIntro(), getTabComment()]) {
-            if (!body || body.querySelector('.bctr-wait-hint')) continue;
-            const el = document.createElement('div');
-            el.className = 'bctr-wait-hint';
-            el.textContent = waitingHintText();
-            body.prepend(el);
-        }
-    }
+    // 简介没有原生加载态，等待期放B站同款条状骨架屏；评论自带加载动画，不重复放骨架。
+    const WAIT_SK_INTRO = '<div class="bctr-sk-wrap">'
+        + '<div class="bctr-sk bctr-sk-title"></div>'
+        + '<div class="bctr-sk-line bctr-sk w90" style="margin-top:16px"></div>'
+        + '<div class="bctr-sk-line bctr-sk w60"></div>'
+        + '<div class="bctr-sk-line bctr-sk w90"></div>'
+        + '</div><div class="bctr-wait-text"></div>';
+    const WAIT_TEXT = '加载较慢：可能被网络或扩展拦截，刷新页面可重试。';
 
-    function waitingHintText() {
-        return (shellHardDeadline && Date.now() >= shellHardDeadline)
-            ? 'B站评论组件没就绪（可能被网络或扩展拦住了），刷新页面可重试。'
-            : '正在等B站页面脚本就绪…';
+    // 简介等待期放骨架屏；评论正常直接交给B站自己的加载动画，仅超时（组件被拦截）给文字提示。
+    // 复用已有节点（路由重置不重建），状态/文案变化时才写 DOM。
+    function ensureWaitHint() {
+        const late = !!(shellHardDeadline && Date.now() >= shellHardDeadline);
+        const intro = getTabIntro();
+        if (intro) {
+            let el = intro.querySelector('.bctr-wait-hint');
+            if (!el) {
+                el = document.createElement('div');
+                el.className = 'bctr-wait-hint';
+                el.innerHTML = WAIT_SK_INTRO;
+                intro.prepend(el);
+            }
+            el.classList.toggle('error', late);
+            const t = el.querySelector('.bctr-wait-text');
+            const text = late ? WAIT_TEXT : '';
+            if (t && t.textContent !== text) t.textContent = text;
+        }
+        const comment = getTabComment();
+        if (comment) {
+            let el = comment.querySelector('.bctr-wait-hint');
+            if (late) {
+                if (!el) {
+                    el = document.createElement('div');
+                    el.className = 'bctr-wait-hint error';
+                    el.innerHTML = '<div class="bctr-wait-text"></div>';
+                    comment.prepend(el);
+                }
+                const t = el.querySelector('.bctr-wait-text');
+                if (t && t.textContent !== WAIT_TEXT) t.textContent = WAIT_TEXT;
+            } else if (el) {
+                el.remove();
+            }
+        }
     }
 
     function removeWaitHint(body) {
@@ -1713,8 +1737,10 @@
                 syncActionRoots();
                 triggerCommentLazyLoad();
             }
+            // 懒搬移：首次切到「简介」才把简介节点搬进来（syncPanelContents 末尾的
+            // switchTab 会因 inSync 直接返回，不会递归）
+            if (next === 'intro' && !introPopulated) syncPanelContents();
             markGeometryDirty();
-            updateOverlayScrollbar();
             if (!silent) log('切换页签:', next);
         });
     }
@@ -1727,6 +1753,7 @@
             restoreAllMoved(restoreScope);
             resetShellState();
             movesPending = true;
+            introPopulated = false;
             appliedTab = '';
             const intro = getTabIntro();
             const introHints = intro ? Array.from(intro.querySelectorAll('.bctr-wait-hint')) : [];
@@ -1747,7 +1774,6 @@
             else clearCommentShadowState();
             ensureWaitHint();
             switchTab(activeTab, true);
-            updateOverlayScrollbar();
         });
     }
 
@@ -1755,6 +1781,7 @@
         safeDOMOperation(() => {
             restoreAllMoved(restoreScope);
             resetShellState();
+            introPopulated = false;
             appliedTab = '';
             const panel = getPanel();
             if (panel) panel.remove();
@@ -1807,7 +1834,7 @@
     const ACTION_CSS = `
         :host { flex-wrap: wrap !important; row-gap: 2px !important; }
         :host > * { white-space: nowrap !important; }
-        :host > *:not(:first-child) { margin-left: 12px !important; }
+        :host > *:not(:first-child) { margin-left: 8px !important; }
         button { flex: 0 0 auto !important; }
         #reply { flex: 0 0 auto !important; }
         :host > :last-child { margin-right: 0 !important; }
@@ -1836,7 +1863,6 @@
                 for (const node of record.addedNodes) if (node.nodeType === 1) added.push(node);
             }
             if (added.length) {
-                resetSbGeom();
                 scanShadowNodes(added);
             }
             if (actionRoots.has(root)) syncActionRoot(root);
@@ -2012,7 +2038,7 @@
 
         // 自定义元素可能晚于插入才挂载 shadow root；只复查这些宿主，不遍历整棵评论 DOM。
         const now = Date.now();
-        if (now - lastShadowScanAt >= 5000) {
+        if (now - lastShadowScanAt >= 250) {
             for (const host of pendingShadowHosts) {
                 if (!host.isConnected) {
                     pendingShadowHosts.delete(host);
@@ -2057,151 +2083,6 @@
         const tab = getTabComment();
         if (app && tab && tab.contains(app)) return app;
         return tab;
-    }
-
-    function getActiveScroller() {
-        return activeTab === 'intro' ? getTabIntro() : getCommentScroller();
-    }
-
-    /* ================= 自绘浮动滚动条（overlay 模式） =================
-       原生滚动条被 scrollbar-width:none 完全隐藏（不留 10px 槽位、也没有轨道底色），
-       这里按 tabbody 的滚动状态画一根浮动滑块：滚动/悬停时淡入，闲置自动淡出。
-       容器仍是真正的滚动容器，滚轮、键盘、触摸滚动全部照常可用。 */
-
-    let sbIdleTimer = 0;
-    let sbDragging = false;
-    // 指针停在滑块上：闲置淡出必须让路，否则鼠标刚移上去滑块就没了，永远抓不住
-    let sbHover = false;
-    // 上一次写进 DOM 的几何值：没变就不写，省掉无谓的样式失效
-    const sbGeom = { body: null, top: -1, height: -1, scrollHeight: -1, thumbH: -1, y: -1 };
-
-    function resetSbGeom() {
-        sbGeom.body = null;
-        sbGeom.top = sbGeom.height = sbGeom.scrollHeight = sbGeom.thumbH = sbGeom.y = -1;
-    }
-
-    // 高频滚动/resize 合帧计算，避免每个事件都同步读布局。
-    const scheduleOverlayUpdate = coalesceRaf(() => updateOverlayScrollbar(false));
-
-    function showSbThumb() {
-        const track = document.getElementById(CONFIG.sbTrackId);
-        if (!track) return;
-        track.classList.add('show');
-        clearTimeout(sbIdleTimer);
-        sbIdleTimer = setTimeout(() => {
-            if (!sbDragging && !sbHover) track.classList.remove('show');
-        }, 900);
-    }
-
-    function hideSbThumb() {
-        clearTimeout(sbIdleTimer);
-        const track = document.getElementById(CONFIG.sbTrackId);
-        if (track && !sbDragging && !sbHover) track.classList.remove('show');
-    }
-
-    function updateOverlayScrollbar(measureGeometry = true) {
-        const track = document.getElementById(CONFIG.sbTrackId);
-        const thumb = document.getElementById(CONFIG.sbThumbId);
-        if (!track || !thumb) return;
-
-        const body = getActiveScroller();
-        if (!body) { track.classList.remove('show'); return; }
-        // 未选中的「简介」页签是 0 高裁剪状态，没有滚动条可言；
-        // 评论页签未选中时 #commentapp 也已经是 0 高，走下面的 sh<=ch 分支自动隐藏
-        if (body === getTabIntro() && body.hidden) { track.classList.remove('show'); return; }
-
-        const reuseGeometry = !measureGeometry && sbGeom.body === body && sbGeom.height >= 0;
-        const sh = reuseGeometry ? sbGeom.scrollHeight : body.scrollHeight;
-        const ch = reuseGeometry ? sbGeom.height : body.clientHeight;
-        const top = reuseGeometry ? sbGeom.top : body.offsetTop;
-        if (!reuseGeometry) {
-            sbGeom.body = body;
-            sbGeom.scrollHeight = sh;
-        }
-        // 轨道位置只在面板尺寸变化时才需要重写
-        if (top !== sbGeom.top || ch !== sbGeom.height) {
-            sbGeom.top = top;
-            sbGeom.height = ch;
-            track.style.top = top + 'px';
-            track.style.height = ch + 'px';
-        }
-        if (sh <= ch + 1) { track.classList.remove('show'); return; }
-
-        const thumbH = Math.max(28, Math.round(ch * ch / sh));
-        const maxScroll = sh - ch;
-        const y = Math.round((body.scrollTop / maxScroll) * (ch - thumbH));
-        if (thumbH !== sbGeom.thumbH) {
-            sbGeom.thumbH = thumbH;
-            thumb.style.height = thumbH + 'px';
-        }
-        if (y !== sbGeom.y) {
-            sbGeom.y = y;
-            thumb.style.transform = 'translateY(' + y + 'px)';
-        }
-    }
-
-    // 绑定一次：页签滚动 → 更新滑块；面板悬停 → 淡入淡出；滑块可拖动
-    function initOverlayScrollbar(panel) {
-        if (panel.dataset.sbBound) return;   // 只绑一次；先看标记，省掉一次 querySelector
-        const thumb = panel.querySelector('#' + CONFIG.sbThumbId);
-        if (!thumb) return;
-        panel.dataset.sbBound = '1';
-        resetSbGeom();                       // 面板是新建的，缓存的几何值作废
-        sbHover = false;                     // 旧滑块被换掉时不会收到 mouseleave，悬停标记要清
-
-        // scroll 事件不冒泡，但捕获阶段会经过祖先：在面板上挂一个捕获监听，
-        // 就能收到所有后代滚动器的事件。评论页签的滚动器现在是 #commentapp，
-        // 所以按"本页签的滚动容器"过滤，别把推荐列表等内部滚动也算进来。
-        panel.addEventListener('scroll', (e) => {
-            const t = e.target;
-            if (t === getTabIntro() || t === getTabComment() || (t && t.id === 'commentapp')) {
-                scheduleOverlayUpdate();
-                showSbThumb();
-            }
-        }, { passive: true, capture: true });
-        panel.addEventListener('mouseenter', () => { updateOverlayScrollbar(); showSbThumb(); });
-        panel.addEventListener('mouseleave', hideSbThumb);
-
-        // 悬停期间不许淡出（showSbThumb 的 900ms 计时器看 sbHover）；
-        // 移开后重新起一次计时，恢复"闲置自动淡出"。
-        thumb.addEventListener('mouseenter', () => { sbHover = true; showSbThumb(); });
-        thumb.addEventListener('mouseleave', () => { sbHover = false; showSbThumb(); });
-
-        thumb.addEventListener('mousedown', (e) => {
-            if (e.button !== 0) return;
-            const body = getActiveScroller();
-            if (!body) return;
-            e.preventDefault();
-            e.stopPropagation();
-
-            const ch = body.clientHeight;
-            const maxScroll = Math.max(1, body.scrollHeight - ch);
-            const trackRange = Math.max(1, ch - thumb.offsetHeight);
-            const startY = e.clientY;
-            const startTop = body.scrollTop;
-            sbDragging = true;
-            thumb.classList.add('dragging');
-            document.body.style.userSelect = 'none';
-
-            // 高回报率鼠标一秒能抛上百个 mousemove，统一合并到每帧一次
-            let lastClientY = startY;
-            const applyMove = coalesceRaf(() => {
-                const dy = lastClientY - startY;
-                body.scrollTop = Math.max(0, Math.min(maxScroll, startTop + dy * (maxScroll / trackRange)));
-                // 滑块位置由 scrollTop 触发的 scroll 事件统一刷新，这里不用再算一遍
-            });
-            const onMove = (ev) => { lastClientY = ev.clientY; applyMove(); };
-            const onUp = () => {
-                sbDragging = false;
-                thumb.classList.remove('dragging');
-                document.body.style.userSelect = '';
-                document.removeEventListener('mousemove', onMove);
-                document.removeEventListener('mouseup', onUp);
-                showSbThumb();
-            };
-            document.addEventListener('mousemove', onMove);
-            document.addEventListener('mouseup', onUp);
-        });
     }
 
     /* 单屏布局会触发B站离屏自动 PiP：锁住页面滚动、关闭自动 PiP，并退出已进入的小窗。
@@ -2493,7 +2374,6 @@
         syncHeaderOffset();
         syncLayoutObservers();
         markGeometryDirty();
-        updateOverlayScrollbar();
         updatePlayerLayout(true);
         scheduleFollowUpResizes();
         if (persist) GM_setValue('showHeader', showHeader);
@@ -2531,7 +2411,6 @@
         syncDragHandle();   // 关闭布局时手柄一并撤掉，别在B站原布局上留一条隐形拖拽带
         syncToggleButtonState(toggleBtn);
         markGeometryDirty();
-        updateOverlayScrollbar();
         pinDocumentScroll();
         exitAutoMiniPip();
         if (!layoutEnabled || layoutCanApply()) {
@@ -2977,6 +2856,7 @@
         const keepLayout = layoutEnabled && layoutVisualsCanApply();
         lastRoutePath = window.location.pathname;
         lastRouteSearch = window.location.search;
+        disableTitleLink();            // 仅 /list/ 有效，路由变化时跑一次即可
         routeReusedCommentApp = null;
         /* B站点播放列表/合集换视频时通常不重建页面壳，只是原地替换内容。
            壳没变就别拆面板重建（那会造成右侧闪空白、像整页重载），
@@ -3094,7 +2974,6 @@
                         }
                     }
                 }
-                if (records.some((record) => record.target.id === 'commentapp')) resetSbGeom();
                 if (!movesPending) {
                     clearTimeout(pendingScanTimer);
                     pendingScanTimer = 0;
@@ -3121,9 +3000,23 @@
         window.addEventListener('pageshow', checkRouteAndShell);
     }
 
-    /* ================= 定时体检 =================
-       1 秒一次的自愈循环。原则：常态下只做「零文档查询」的廉价检查，
+    /* ================= 空闲体检 =================
+       自愈循环放进 requestIdleCallback：空闲立即跑、忙期最多延迟 2s（timeout 兜底），
+       避免固定 setInterval 在滚动/播放忙期插队造成 jank。不支持 idle 的内核退回 setTimeout。
+       原则：常态下只做「零文档查询」的廉价检查，
        只有发现异常（面板被B站吞掉、SPA 换了视频）才付出全量扫描的代价。 */
+
+    function scheduleTick() {
+        // 2s 节拍器保证节奏；每期把 tick 对齐到空闲执行（500ms 内），忙期不插队、空闲不空转。
+        setTimeout(() => {
+            if (typeof window.requestIdleCallback === 'function') {
+                window.requestIdleCallback(() => tick(), { timeout: 500 });
+            } else {
+                tick();
+            }
+            scheduleTick();
+        }, 2000);
+    }
 
     function tick() {
         if (document.hidden) return;   // 后台标签页不干活；回到前台会立刻补一次（见 visibilitychange）
@@ -3133,8 +3026,7 @@
         const routeChanged = routeHasChanged();
         if (routeChanged) handleRouteChange();
 
-        disableTitleLink();            // 仅 /list/ 页面有效，幂等
-        syncFullscreenClass();         // 全屏状态镜像（事件之外的兜底：一次属性读，值没变就返回）
+        syncFullscreenClass();         // 全屏状态镜像（一次属性读，值没变就返回；observer 之外的兜底）
         const playerFs = fsMirrorState === true;
 
         const canApply = layoutEnabled && layoutCanApply();
@@ -3156,8 +3048,8 @@
                 exitAutoMiniPip();     // 已经进了小窗就退出来（走缓存，常态零查询）
 
                 // 换视频 / 节点被吞 / 壳内简介块有增删 → 立即全量重搬；
-                // 其余空闲健康时跳过全量扫描，仅每 10 秒兜底一次
-                if (routeChanged || !panelIsHealthy() || shellIntroDirty || tickCount % 10 === 0) {
+                // 其余空闲健康时跳过全量扫描，仅每 30 秒兜底一次（tick 2s × 15）
+                if (routeChanged || !panelIsHealthy() || shellIntroDirty || tickCount % 15 === 0) {
                     // applyWidths 顺手校验行内宽度还在不在（B站重写 style 属性时补回来），代价是一次属性读
                     if (ensurePanel()) { syncPanelContents(); applyWidths(); }
                     shellIntroDirty = false;
@@ -3175,7 +3067,6 @@
         if (geoDirty) {
             geoDirty = false;
             if (layoutEnabled && !isDragging) positionHandle();
-            updateOverlayScrollbar();
         }
         tickCount++;
     }
@@ -3190,6 +3081,7 @@
         registerSettingsMenu();
         lastRoutePath = window.location.pathname;
         lastRouteSearch = window.location.search;
+        disableTitleLink();
 
         // 首屏结构性探测：B站前端 DOM 大改时主动提醒（只探一次，不刷屏）
         if (!document.querySelector(CONFIG.vdconSelector)) {
@@ -3257,12 +3149,13 @@
             updatePlayerLayout(true);
         }, true);
 
-        // 回到前台立刻补一次体检（后台期间定时器与 rAF 都被浏览器节流）
+        // 回到前台立刻补一次体检（后台期间 idle/定时器都被浏览器节流）
         document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
 
-        setInterval(tick, 1000);
+        scheduleTick();
 
-        // 首屏兜底：DOM 就绪后再清一次滚动位置（浏览器可能恢复上次的滚动位置）
+        // 首屏兜底：DOM 就绪/稍后再清一次滚动位置（浏览器可能恢复上次的滚动位置）。
+        // 常态钉滚动已由 scroll 监听+体检负责，这里只留两个一次性时机，去掉重复定时器。
         const earlyPin = () => { disableAutoPipFlag(); pinDocumentScroll(); exitAutoMiniPip(); };
         if (document.readyState === 'loading') {
             document.addEventListener('DOMContentLoaded', earlyPin);
@@ -3270,8 +3163,6 @@
             earlyPin();
         }
         setTimeout(earlyPin, 300);
-        setTimeout(earlyPin, 1200);
-        setTimeout(earlyPin, 3000);
 
         // 主动 kickstart 一次壳/面板构建，不必等首个 urgent mutation 或下一秒体检：
         // 面板挂 body、ensurePanel 自带 layoutCanApply 守卫，壳没就绪就空跑，搬评论仍受 movesGate 保护。

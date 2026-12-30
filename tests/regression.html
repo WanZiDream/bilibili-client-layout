@@ -248,6 +248,7 @@
     const preceded = (a, b) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
     const podAt = () => intro().querySelector('.video-pod');
     const recAt = () => intro().querySelector('.recommend-list-v1');
+    await showIntro();
     assert(!!podAt() && !!recAt() && preceded(podAt(), recAt()),
         'intro-order: playlist starts before recommend list');
 
@@ -331,6 +332,11 @@
       await wait(10);
     }
   };
+  // 懒搬移后默认评论页签不搬简介；需要断言简介内容的用例先切到「简介」触发搬移
+  const showIntro = async () => {
+    document.querySelector('#bctr-tabbar .bctr-tab[data-tab="intro"]').click();
+    await waitFor(() => !!document.querySelector('#bctr-tab-intro .video-info-container'), 2500);
+  };
   const finish = () => {
     const payload = { case: testCase, pass: results.every((item) => item.pass), durationMs: Math.round(performance.now() - startedAt), results };
     document.body.dataset.result = JSON.stringify(payload);
@@ -365,6 +371,7 @@
     observer.disconnect();
     assert(allApps().length === 1 && panelApps().length === 1, 'history-first: exactly one comment container after ready');
     assert(!oldApp.isConnected, 'history-first: old comment node disconnected');
+    await showIntro();
     assert(!!document.querySelector('#bctr-tab-intro .video-info-container'), 'history-first: intro moves after hydration');
     assert(movedAt - mountedAt < 250, 'history-first: ready comment moves promptly', { delayMs: Math.round(movedAt - mountedAt) });
   }
@@ -374,14 +381,14 @@
     window.dispatchEvent(new PopStateEvent('popstate'));
     await wait(50);
     resetShell('BVHINT1', true);
-    await waitFor(() => !!document.querySelector('#bctr-tab-comment .bctr-wait-hint'));
-    const hint = document.querySelector('#bctr-tab-comment .bctr-wait-hint');
+    await waitFor(() => !!document.querySelector('#bctr-tab-intro .bctr-wait-hint'));
+    const hint = document.querySelector('#bctr-tab-intro .bctr-wait-hint');
     pushRoute('BVHINT2');
     window.dispatchEvent(new PopStateEvent('popstate'));
     await wait(50);
     resetShell('BVHINT2', true);
     await wait(50);
-    assert(document.querySelector('#bctr-tab-comment .bctr-wait-hint') === hint, 'hint-reuse: waiting hint node survives route reset');
+    assert(document.querySelector('#bctr-tab-intro .bctr-wait-hint') === hint, 'hint-reuse: waiting hint node survives route reset');
   }
 
   async function runDomFirst() {
@@ -390,6 +397,7 @@
     resetShell('BVDOM');
     await waitFor(() => panelApps().length === 1 && panelApps()[0] !== oldApp && panelApps()[0].querySelector('bili-comments'));
     assert(allApps().length === 1, 'dom-first: no duplicate comment container');
+    await showIntro();
     assert(document.querySelector('#bctr-tab-intro .video-info-container h1').textContent === 'BVDOM title', 'dom-first: new intro loaded');
   }
 
@@ -409,6 +417,7 @@
     await wait(5300);
     assert(oldApp.scrollTop === 120, 'reuse: health check preserves comment scroll', { scrollTop: oldApp.scrollTop });
     assert(allApps().length === 1, 'reuse: one comment container');
+    await showIntro();
     assert(document.querySelector('#bctr-tab-intro .video-info-container h1').textContent === 'BVREUSE title', 'reuse: new title loaded');
   }
 
@@ -783,16 +792,12 @@
         'settings-fixed: scrollbar mode command is removed from menu');
     assert(!gmMenuCommands.some((item) => item.name.includes('中央提示')),
         'settings-fixed: volume OSD command is removed from menu');
-    const panel = document.querySelector('#bctr-panel');
-    const track = document.querySelector('#bctr-sb-track');
-    const thumb = document.querySelector('#bctr-sb-thumb');
-    assert(!!track && !!thumb, 'settings-fixed: overlay scrollbar is built into the panel');
-    panel.dispatchEvent(new MouseEvent('mouseenter'));
-    await waitFor(() => track.classList.contains('show'));
-    assert(track.classList.contains('show') && parseFloat(thumb.style.height) > 0,
-        'settings-fixed: overlay scrollbar stays enabled despite legacy hidden setting', {
-            show: track.classList.contains('show'),
-            thumbHeight: thumb.style.height
+    assert(!document.querySelector('#bctr-sb-track') && !document.querySelector('#bctr-sb-thumb'),
+        'settings-fixed: custom overlay scrollbar removed');
+    const introBody = document.querySelector('#bctr-tab-intro');
+    assert(getComputedStyle(introBody).scrollbarWidth === 'thin',
+        'settings-fixed: native thin scrollbar enabled despite legacy hidden setting', {
+            scrollbarWidth: getComputedStyle(introBody).scrollbarWidth
         });
     const video = document.querySelector('video');
     video.volume = 0.5;
@@ -810,6 +815,7 @@
 
   async function runBasic() {
     assert(document.querySelectorAll('#bctr-panel').length === 1, 'basic: panel exists');
+    await showIntro();
     const pod = document.querySelector('#bctr-tab-intro .video-pod');
     const podStyle = getComputedStyle(pod);
     assert(podStyle.boxSizing === 'border-box' && podStyle.padding === '0px 16px 8px',
