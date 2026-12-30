@@ -187,6 +187,12 @@
         return window.location.pathname.startsWith('/list/');
     }
 
+    // 首帧即可判定"这页要双栏"的 URL（不依赖 DOM），用于 document-start 提前注入样式。
+    function isLayoutUrl() {
+        const p = window.location.pathname;
+        return p.startsWith('/video/') || p.startsWith('/list/');
+    }
+
     const CONFIG = {
         vdconSelector: "#mirror-vdcon",
         leftContainerSelector: "#mirror-vdcon .left-container",
@@ -313,6 +319,7 @@
     let shellDeadline = 0;      // 兜底截止时间戳（0 = 未开始计时）
     let shellHardDeadline = 0;  // 终极截止：到点后只搬简介，不碰 #commentapp
     let movesPending = false; // 是否正处在"等补全、暂不搬节点"的状态
+    let shellIntroDirty = false; // 壳内简介块有增删（晚挂载/重渲染）→ 下次体检立即全量同步
     // 补全完成前【不能往B站的容器里插任何节点】（面板已改挂 body）；拖拽手柄须等补全（见 syncDragHandle）。
     // ⇄ 按钮双栏下挂在自建面板的页签栏（非B站容器），不往B站容器插节点，故无需此守卫。
     let shellInjectionOk = false;
@@ -521,15 +528,16 @@
 
     function applyWidths() {
         const right = getRightContainer();
-        if (!right) return;
         const p = layoutVisualsCanApply() ? clampPercent(rightPercent) : null;
         // 面板是 #app 之外的悬浮层，宽度必须由 JS 给（否则 auto 会撑成一整屏）；
-        // 这条很轻，放在下面的去重检查之前，保证任何路径进来都能同步到
+        // 这条很轻，放在下面的去重检查之前，保证任何路径进来都能同步到。
+        // 壳未就绪（首帧提前建面板）时右栏不存在，也先给面板宽度，避免撑满整屏。
         const panel = getPanel();
         if (panel) {
             const w = p === null ? '' : (p + 'vw');
             if (panel.style.width !== w) panel.style.width = w;
         }
+        if (!right) return;
         // 常态（值没变、宿主没换、行内声明还在）直接返回，拖拽之外基本零成本
         if (p !== null && p === lastAppliedPercent && right === lastWidthHost
             && right.style.getPropertyPriority('flex') === 'important') return;
@@ -1442,12 +1450,15 @@
 
     // 简介页签要收纳的节点（左栏信息块 + 原右栏信息块），启动时合并一次即可
     const introSelectors = CONFIG.introMovesFromLeft.concat(CONFIG.introMovesFromRight);
+    const INTRO_JOINED = introSelectors.join(',');
 
     // 只管面板骨架：建一次，被B站重渲染吞掉就补回来
     function ensurePanel() {
         if (!layoutEnabled) return null;
         return safeDOMOperation(() => {
-            if (!layoutCanApply()) return null;
+            // 壳就绪即可建；首帧提前量（grace 内且是双栏 URL）也允许先挂骨架，
+            // 让双栏外观从第一帧就在，内容仍等 movesGate 补全后再搬。
+            if (!layoutCanApply() && !(isLayoutUrl() && document.body && Date.now() < layoutGraceUntil)) return null;
 
             let panel = getPanel();
             if (!panel) {
@@ -3071,6 +3082,18 @@
             let pendingScanTimer = 0;
             let lastPendingScanAt = 0;
             routeObserver = new MutationObserver((records) => {
+                // 壳内简介块增删（晚挂载/被B站重建）→ 标脏，下次体检立即全量同步；
+                // 空闲健康时据此跳过逐选择器的全量扫描
+                for (const record of records) {
+                    for (const nodes of [record.addedNodes, record.removedNodes]) {
+                        for (const n of nodes) {
+                            if (n.nodeType !== 1) continue;
+                            if (n.matches(INTRO_JOINED)
+                                || ((n.classList.contains('left-container') || n.classList.contains('right-container'))
+                                    && n.querySelector(INTRO_JOINED))) shellIntroDirty = true;
+                        }
+                    }
+                }
                 if (records.some((record) => record.target.id === 'commentapp')) resetSbGeom();
                 if (!movesPending) {
                     clearTimeout(pendingScanTimer);
@@ -3132,10 +3155,12 @@
                 disableAutoPipFlag();  // 关掉浏览器自动画中画开关（走缓存，常态零查询）
                 exitAutoMiniPip();     // 已经进了小窗就退出来（走缓存，常态零查询）
 
-                // 换视频 / 节点被B站吞掉 / 还在等补全 → 全量重搬；否则每 5 秒兜底扫一次
-                if (routeChanged || !panelIsHealthy() || tickCount % 5 === 0) {
+                // 换视频 / 节点被吞 / 壳内简介块有增删 → 立即全量重搬；
+                // 其余空闲健康时跳过全量扫描，仅每 10 秒兜底一次
+                if (routeChanged || !panelIsHealthy() || shellIntroDirty || tickCount % 10 === 0) {
                     // applyWidths 顺手校验行内宽度还在不在（B站重写 style 属性时补回来），代价是一次属性读
                     if (ensurePanel()) { syncPanelContents(); applyWidths(); }
+                    shellIntroDirty = false;
                 }
                 guardNodesOnce();      // 标题/UP主面板/弹幕列表自愈（常态零查询）
                 syncDanmakuBar();      // 发送条搬进底部控制条；被B站重渲染或换播放器后自愈
@@ -3255,6 +3280,24 @@
         log('脚本初始化完成；布局:', layoutEnabled ? '客户端双栏' : 'B站原布局',
             '；右栏宽度', Math.round(rightPercent) + '%');
     }
+
+    // 首帧提前挂双栏框架：document-start 即注入布局样式并（若 body 已存在）挂面板骨架，
+    // B站壳节点一出现就已是双栏形态，避免先闪一帧原生框架；内容搬移仍等 movesGate 补全。
+    // grace 保护早期样式/面板不被体检 teardown；若模板变化壳始终不出现，到期自动还原原生。
+    function earlyLayout() {
+        if (!layoutEnabled || !isLayoutUrl()) return;
+        // document-start 极早期 documentElement 可能尚未建好；此时交给 init 兜底，不抢跑。
+        if (!(document.head || document.documentElement)) return;
+        try {
+            layoutGraceUntil = Date.now() + CONFIG.shellGiveUpTimeoutMs;
+            buildLayoutStyle();
+            syncHeaderOffset();
+            if (document.body) ensurePanel();
+        } catch (error) {
+            // 首帧提前量失败不影响 DOMContentLoaded 的 init 兜底
+        }
+    }
+    earlyLayout();
 
     // document-start 只为提前接入评论组件定义；布局初始化仍等页面壳就绪。
     const start = () => {
